@@ -7,16 +7,11 @@
 use std::cell::RefCell;
 use std::io::{BufRead, Write};
 use std::mem::{size_of, zeroed};
-use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::sync::Mutex;
 use std::time::Instant;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
-use windows_sys::Win32::Graphics::GdiPlus::{
-    GdipBitmapGetPixel, GdipCreateBitmapFromFile, GdipDisposeImage, GdipGetImageHeight,
-    GdipGetImageWidth, GdiplusStartup, GdiplusStartupInput, GpBitmap,
-};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::UI::HiDpi::*;
@@ -45,14 +40,14 @@ const AT_TRANS_ALPHA: f32 = 0.60;
 const AT_TRANS_GAP: f32 = 0.20;
 const AT_INACTIVE_SCALE: f32 = 0.95;
 const AT_GLOW_ALPHA: f32 = 0.45;
-const AT_BACKDROP: u32 = 232;
-const AT_SCROLL_MS: f32 = 560.0;
-const AT_STAGGER_MS: f32 = 32.0;
-const AT_ALPHA_IN_MS: f32 = 330.0;
-const AT_ALPHA_OUT_MS: f32 = 500.0;
-const AT_BLUR_TRANS_MS: f32 = 300.0;
+const AT_SHADOW_ALPHA: f32 = 0.38;
+const AT_BACKDROP: u32 = 0;
+const AT_SCROLL_MS: f32 = 680.0;
+const AT_STAGGER_MS: f32 = 28.0;
+const AT_ALPHA_IN_MS: f32 = 380.0;
+const AT_ALPHA_OUT_MS: f32 = 540.0;
+const AT_BLUR_TRANS_MS: f32 = 340.0;
 const AT_LIFT_SETTLE_MS: f32 = 340.0;
-const AT_FALLBACK_BG: [[u8; 3]; 3] = [[0x20, 0x20, 0x20], [0x14, 0x14, 0x14], [0x05, 0x05, 0x05]];
 
 fn dist_alpha(dist: i32) -> f32 {
     match dist {
@@ -73,7 +68,6 @@ thread_local! {
             canvas: None,
             cross: None,
             cross_hwnd: null_mut(),
-            cover_cache: None,
             last_slot: None,
         })
     };
@@ -85,7 +79,6 @@ struct State {
     /// The close button of the full screen, a window of its own because the text lets clicks through.
     cross: Option<Canvas>,
     cross_hwnd: HWND,
-    cover_cache: Option<(String, [[u8; 3]; 3])>,
     /// Last ArchiveTune fullscreen slot: (song_seq, slot, active_entry_step_height).
     last_slot: Option<(u32, i32, i32)>,
 }
@@ -317,14 +310,6 @@ fn wrap(text: &[u16], edges: &[i32], width: i32) -> Vec<(usize, usize)> {
 fn main() {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let mut gdi_token: usize = 0;
-        let gdi_in = GdiplusStartupInput {
-            GdiplusVersion: 1,
-            DebugEventCallback: 0,
-            SuppressBackgroundThread: 0,
-            SuppressExternalCodecs: 0,
-        };
-        GdiplusStartup(&mut gdi_token, &gdi_in, null_mut());
 
         let mut fonts = 0;
         AddFontMemResourceEx(FONT.as_ptr().cast(), FONT.len() as u32, null(), &mut fonts);
@@ -371,7 +356,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     s.canvas = None;
                 });
                 place(hwnd);
-                SetTimer(hwnd, FRAME_TIMER, 16, None);
+                // 10ms aligns to every 15.6ms Windows timer tick (~64 FPS instead of ~32 FPS at 16ms).
+                SetTimer(hwnd, FRAME_TIMER, 10, None);
             }
             WM_TIMER if wp == FRAME_TIMER => frame(hwnd),
             WM_TIMER => place(hwnd),
@@ -406,15 +392,6 @@ unsafe fn place(hwnd: HWND) {
             };
             let place = (r.left + (free - width) / 2, r.top, width, r.bottom - r.top, !line.screen && light_theme());
             if s.canvas.as_ref().is_none_or(|c| c.place != place) {
-                let gradient = if line.screen {
-                    if let Some(at) = &line.archive {
-                        resolve_gradient(&mut s.cover_cache, &at.cover)
-                    } else {
-                        AT_FALLBACK_BG
-                    }
-                } else {
-                    AT_FALLBACK_BG
-                };
                 let (scroll_from, scroll_dir) = match (&line.archive, line.screen, s.last_slot) {
                     (Some(at), true, Some((seq, prev_slot, step_h))) if seq == at.song_seq => {
                         let delta = at.slot - prev_slot;
@@ -428,7 +405,7 @@ unsafe fn place(hwnd: HWND) {
                     }
                     _ => (0.0, 0),
                 };
-                s.canvas = Canvas::new(line, place, scale, gradient, scroll_from, scroll_dir);
+                s.canvas = Canvas::new(line, place, scale, scroll_from, scroll_dir);
                 if let (Some(at), true, Some(c)) = (&line.archive, line.screen, &s.canvas) {
                     s.last_slot = Some((at.song_seq, at.slot, c.active_step_h()));
                 } else if line.archive.is_none() || !line.screen {
@@ -466,11 +443,11 @@ unsafe fn place_cross(hwnd: HWND, visible: bool) -> HWND {
                 let (screen, scale) = primary_screen();
                 let side = (CROSS_SIZE as f32 * scale) as i32;
                 let line = Line::parse("56\t0\t0\t0\t\t×\t");
-                s.cross = line.and_then(|l| Canvas::new(&l, (screen.right - side, 0, side, side, false), scale, AT_FALLBACK_BG, 0.0, 0));
+                s.cross = line.and_then(|l| Canvas::new(&l, (screen.right - side, 0, side, side, false), scale, 0.0, 0));
                 if let Some(cross) = &mut s.cross {
                     // A visible background makes the whole square clickable.
                     cross.backdrop = 128;
-                    cross.paint(cross_hwnd, f32::MAX, 0.0, 0.0);
+                    cross.paint(cross_hwnd, f32::MAX, 0.0);
                 }
                 RegisterHotKey(hwnd, ESC_HOTKEY, MOD_NOREPEAT, VK_ESCAPE as u32);
             }
@@ -484,10 +461,9 @@ unsafe fn frame(hwnd: HWND) {
     unsafe {
         let done = STATE.with_borrow_mut(|s| {
             let (Some(line), Some(canvas)) = (&s.line, &mut s.canvas) else { return true };
-            let elapsed_ms = line.started.elapsed().as_secs_f32() * 1000.0;
-            let pos_ms = line.offset_ms + elapsed_ms;
+            let pos_ms = line.offset_ms + line.started.elapsed().as_secs_f32() * 1000.0;
             let (sung, karaoke_done) = line.sung(pos_ms);
-            let animating = canvas.paint(hwnd, sung, pos_ms, elapsed_ms);
+            let animating = canvas.paint(hwnd, sung, pos_ms);
             karaoke_done && !animating && !line.is_archive_solo()
         });
         if done {
@@ -591,125 +567,6 @@ unsafe fn light_theme() -> bool {
     }
 }
 
-// ── Album cover tint extraction (ArchiveTune LyricsScreen / LyricsGlassStyle) ──
-
-fn resolve_gradient(cache: &mut Option<(String, [[u8; 3]; 3])>, cover: &str) -> [[u8; 3]; 3] {
-    if cover.is_empty() {
-        return AT_FALLBACK_BG;
-    }
-    if let Some((cached_path, grad)) = cache {
-        if cached_path == cover {
-            return *grad;
-        }
-    }
-    let grad = extract_cover_rgb(cover).map(gradient_from_rgb).unwrap_or(AT_FALLBACK_BG);
-    *cache = Some((cover.to_string(), grad));
-    grad
-}
-
-fn find_cover_file(path: &str) -> Option<std::path::PathBuf> {
-    let p = Path::new(path);
-    if p.is_file() {
-        return Some(p.to_path_buf());
-    }
-    if !p.is_dir() {
-        return None;
-    }
-    for name in ["cover.jpg", "Cover.jpg", "folder.jpg", "Folder.jpg", "front.jpg", "cover.png", "folder.png", "cover.webp"] {
-        let candidate = p.join(name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
-fn extract_cover_rgb(path: &str) -> Option<[u8; 3]> {
-    let file = find_cover_file(path)?;
-    let mut wide: Vec<u16> = file.to_string_lossy().encode_utf16().collect();
-    wide.push(0);
-    unsafe {
-        let mut bmp: *mut GpBitmap = null_mut();
-        if GdipCreateBitmapFromFile(wide.as_ptr(), &mut bmp) != 0 || bmp.is_null() {
-            return None;
-        }
-        let (mut w, mut h) = (0u32, 0u32);
-        GdipGetImageWidth(bmp.cast(), &mut w);
-        GdipGetImageHeight(bmp.cast(), &mut h);
-        let result = if w > 0 && h > 0 {
-            let (mut wr, mut wg, mut wb, mut wsum) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-            let (mut ar, mut ag, mut ab, mut cnt) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-            let grid = 14u32;
-            for gy in 0..grid {
-                let y = ((gy * 2 + 1) * h / (grid * 2)).min(h - 1) as i32;
-                for gx in 0..grid {
-                    let x = ((gx * 2 + 1) * w / (grid * 2)).min(w - 1) as i32;
-                    let mut argb = 0u32;
-                    if GdipBitmapGetPixel(bmp, x, y, &mut argb) != 0 {
-                        continue;
-                    }
-                    let (r, g, b) = (((argb >> 16) & 0xFF) as f32 / 255.0, ((argb >> 8) & 0xFF) as f32 / 255.0, (argb & 0xFF) as f32 / 255.0);
-                    ar += r; ag += g; ab += b; cnt += 1.0;
-                    let (_, s, v) = rgb_to_hsv(r, g, b);
-                    if (0.10..=0.92).contains(&v) {
-                        let weight = s * s + 0.08;
-                        wr += r * weight; wg += g * weight; wb += b * weight; wsum += weight;
-                    }
-                }
-            }
-            if wsum > 0.0 {
-                Some([(wr / wsum * 255.0) as u8, (wg / wsum * 255.0) as u8, (wb / wsum * 255.0) as u8])
-            } else if cnt > 0.0 {
-                Some([(ar / cnt * 255.0) as u8, (ag / cnt * 255.0) as u8, (ab / cnt * 255.0) as u8])
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        GdipDisposeImage(bmp.cast());
-        result
-    }
-}
-
-fn rgb_to_hsv(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
-    let max = r.max(g).max(b);
-    let min = r.min(g).min(b);
-    let d = max - min;
-    let s = if max > 0.0 { d / max } else { 0.0 };
-    let h = if d == 0.0 {
-        0.0
-    } else if max == r {
-        60.0 * (((g - b) / d).rem_euclid(6.0))
-    } else if max == g {
-        60.0 * ((b - r) / d + 2.0)
-    } else {
-        60.0 * ((r - g) / d + 4.0)
-    };
-    (h, s, max)
-}
-
-fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [u8; 3] {
-    let c = v * s;
-    let x = c * (1.0 - ((h / 60.0).rem_euclid(2.0) - 1.0).abs());
-    let m = v - c;
-    let (r, g, b) = match (h as i32 / 60) % 6 {
-        0 => (c, x, 0.0),
-        1 => (x, c, 0.0),
-        2 => (0.0, c, x),
-        3 => (0.0, x, c),
-        4 => (x, 0.0, c),
-        _ => (c, 0.0, x),
-    };
-    [((r + m) * 255.0).round() as u8, ((g + m) * 255.0).round() as u8, ((b + m) * 255.0).round() as u8]
-}
-
-fn gradient_from_rgb(rgb: [u8; 3]) -> [[u8; 3]; 3] {
-    let (h, s, _) = rgb_to_hsv(rgb[0] as f32 / 255.0, rgb[1] as f32 / 255.0, rgb[2] as f32 / 255.0);
-    let sat = (s * 1.15).clamp(0.0, 0.82);
-    [hsv_to_rgb(h, sat, 0.23), hsv_to_rgb(h, sat, 0.14), hsv_to_rgb(h, sat, 0.06)]
-}
-
 /// 3-pass separable box blur (Gaussian approximation) on an 8-bit alpha mask.
 fn box_blur(src: &[u8], w: usize, h: usize, radius: usize) -> Vec<u8> {
     if radius == 0 || w == 0 || h == 0 {
@@ -763,24 +620,6 @@ fn edge_fade(y: i32, h: i32) -> f32 {
         return 1.0;
     };
     t * t * (3.0 - 2.0 * t)
-}
-
-fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
-    (a as f32 + (b as f32 - a as f32) * t).round() as u8
-}
-
-fn bg_rows_for(h: i32, grad: [[u8; 3]; 3]) -> Vec<[u8; 3]> {
-    let half = (h / 2).max(1) as f32;
-    (0..h)
-        .map(|y| {
-            let (c0, c1, t) = if (y as f32) < half {
-                (grad[0], grad[1], y as f32 / half)
-            } else {
-                (grad[1], grad[2], ((y as f32 - half) / (h as f32 - half).max(1.0)).clamp(0.0, 1.0))
-            };
-            [lerp_u8(c0[0], c1[0], t), lerp_u8(c0[1], c1[1], t), lerp_u8(c0[2], c1[2], t)]
-        })
-        .collect()
 }
 
 fn composite_px(br: u8, bg: u8, bb: u8, ba: u32, ta: u32, light: bool) -> u32 {
@@ -893,7 +732,6 @@ struct ArchiveStrip {
 }
 
 struct ArchiveState {
-    bg_rows: Vec<[u8; 3]>,
     strip_x: i32,
     strip_w: i32,
     strips: Vec<ArchiveStrip>,
@@ -906,6 +744,7 @@ struct ArchiveState {
     dot_gap: f32,
     scroll_from: f32,
     scroll_dir: i32,
+    scroll_started: Instant,
     scroll_end_ms: f32,
     scroll_settled: bool,
     entry_gap: i32,
@@ -952,7 +791,6 @@ impl Canvas {
         line: &Line,
         place: (i32, i32, i32, i32, bool),
         scale: f32,
-        gradient: [[u8; 3]; 3],
         scroll_from: f32,
         scroll_dir: i32,
     ) -> Option<Canvas> {
@@ -982,7 +820,7 @@ impl Canvas {
             SetBkMode(dc, TRANSPARENT as i32);
 
             if let (Some(at), true) = (&line.archive, line.screen) {
-                let state = build_archive_fullscreen(w, h, scale, at, &line.points, gradient, scroll_from, scroll_dir);
+                let state = build_archive_fullscreen(w, h, scale, at, &line.points, scroll_from, scroll_dir);
                 return Some(Canvas {
                     place,
                     dc,
@@ -1092,7 +930,7 @@ impl Canvas {
     }
 
     /// Paints the current frame. Returns true if an ongoing animation (scroll/dots) needs more frames.
-    unsafe fn paint(&mut self, hwnd: HWND, sung: f32, pos_ms: f32, elapsed_ms: f32) -> bool {
+    unsafe fn paint(&mut self, hwnd: HWND, sung: f32, pos_ms: f32) -> bool {
         let (x, y, w, h, light) = self.place;
         let pixels = unsafe { std::slice::from_raw_parts_mut(self.bits, (w * h) as usize) };
         let mut dirty = RECT { left: w, top: h, right: 0, bottom: 0 };
@@ -1240,37 +1078,30 @@ impl Canvas {
 
             Mode::Archive(st) => {
                 let old = self.painted.replace(sung);
+                let scroll_elapsed = st.scroll_started.elapsed().as_secs_f32() * 1000.0;
                 let scrolling = !st.scroll_settled;
                 let lifting = !st.solo && pos_ms < st.settle_end_ms;
-                if scrolling && elapsed_ms >= st.scroll_end_ms {
+                if scrolling && scroll_elapsed >= st.scroll_end_ms {
                     st.scroll_settled = true;
                 }
                 if !st.scroll_settled || lifting {
                     animating = true;
                 }
-                let anim_ms = if st.scroll_settled { st.scroll_end_ms } else { elapsed_ms };
+                let anim_ms = if st.scroll_settled { st.scroll_end_ms } else { scroll_elapsed };
 
                 if old.is_none() {
-                    // Paint full screen gradient backdrop once.
-                    for py in 0..h {
-                        let c = st.bg_rows[py as usize];
-                        let px_val = composite_px(c[0], c[1], c[2], self.backdrop, 0, false);
-                        let row_start = (py * w) as usize;
-                        pixels[row_start..row_start + w as usize].fill(px_val);
-                    }
-                    paint_archive_region(pixels, w, h, self.backdrop, st, anim_ms, sung, pos_ms, 0, h);
+                    pixels.fill(0);
+                    paint_archive_region(pixels, w, h, st, anim_ms, sung, pos_ms, 0, h);
                     dirty = RECT { left: 0, top: 0, right: w, bottom: h };
                 } else if scrolling {
                     // Smooth cascaded vertical glide + alpha/blur crossfade: repaint only the lyrics column strip.
                     let x0 = st.strip_x.max(0);
                     let x1 = (st.strip_x + st.strip_w).min(w);
                     for py in 0..h {
-                        let c = st.bg_rows[py as usize];
-                        let px_val = composite_px(c[0], c[1], c[2], self.backdrop, 0, false);
                         let base = (py * w) as usize;
-                        pixels[base + x0 as usize..base + x1 as usize].fill(px_val);
+                        pixels[base + x0 as usize..base + x1 as usize].fill(0);
                     }
-                    paint_archive_region(pixels, w, h, self.backdrop, st, anim_ms, sung, pos_ms, 0, h);
+                    paint_archive_region(pixels, w, h, st, anim_ms, sung, pos_ms, 0, h);
                     dirty = RECT { left: x0, top: 0, right: x1, bottom: h };
                 } else if st.solo {
                     // Repaint only the small breathing dots bounding box.
@@ -1279,15 +1110,13 @@ impl Canvas {
                     let y0 = (st.dots_y as f32 - st.dot_r * 2.0).max(0.0) as i32;
                     let y1 = (st.dots_y as f32 + st.dot_r * 2.0).min(h as f32) as i32;
                     for py in y0..y1 {
-                        let c = st.bg_rows[py as usize];
-                        let px_val = composite_px(c[0], c[1], c[2], self.backdrop, 0, false);
                         let base = (py * w) as usize;
-                        pixels[base + x0 as usize..base + x1 as usize].fill(px_val);
+                        pixels[base + x0 as usize..base + x1 as usize].fill(0);
                     }
                     draw_dots(
                         pixels, w, h,
                         st.dots_x as f32, st.dots_y as f32, st.dot_r, st.dot_gap,
-                        pos_ms, st.solo_ms, Some(&st.bg_rows), self.backdrop, false,
+                        pos_ms, st.solo_ms, None, 0, false,
                     );
                     dirty = RECT { left: x0, top: y0, right: x1, bottom: y1 };
                     animating = true;
@@ -1299,12 +1128,10 @@ impl Canvas {
                         let x0 = st.strip_x.max(0);
                         let x1 = (st.strip_x + st.strip_w).min(w);
                         for py in y0..y1 {
-                            let c = st.bg_rows[py as usize];
-                            let px_val = composite_px(c[0], c[1], c[2], self.backdrop, 0, false);
                             let base = (py * w) as usize;
-                            pixels[base + x0 as usize..base + x1 as usize].fill(px_val);
+                            pixels[base + x0 as usize..base + x1 as usize].fill(0);
                         }
-                        paint_archive_region(pixels, w, h, self.backdrop, st, anim_ms, sung, pos_ms, y0, y1);
+                        paint_archive_region(pixels, w, h, st, anim_ms, sung, pos_ms, y0, y1);
                         dirty = RECT { left: x0, top: y0, right: x1, bottom: y1 };
                     }
                 }
@@ -1476,7 +1303,6 @@ unsafe fn build_archive_fullscreen(
     scale: f32,
     at: &ArchiveData,
     points: &[(f32, f32)],
-    gradient: [[u8; 3]; 3],
     scroll_from: f32,
     scroll_dir: i32,
 ) -> ArchiveState {
@@ -1699,7 +1525,6 @@ unsafe fn build_archive_fullscreen(
 
         let dot_r = (base_font * 0.17).clamp(6.0, 12.0 * scale);
         ArchiveState {
-            bg_rows: bg_rows_for(h, gradient),
             strip_x,
             strip_w,
             strips,
@@ -1711,6 +1536,7 @@ unsafe fn build_archive_fullscreen(
             dot_gap: dot_r * 3.4,
             scroll_from,
             scroll_dir,
+            scroll_started: Instant::now(),
             scroll_end_ms,
             scroll_settled: scroll_end_ms <= 0.0,
             entry_gap,
@@ -1721,16 +1547,29 @@ unsafe fn build_archive_fullscreen(
     }
 }
 
+/// Gentle S-curve scroll easing (avoids jumping 50%+ on the first 100ms).
 fn fast_out_slow_in(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
-    1.0 - (1.0 - t).powi(4)
+    let smooth = t * t * (3.0 - 2.0 * t);
+    let quad_out = 1.0 - (1.0 - t) * (1.0 - t);
+    0.65 * smooth + 0.35 * quad_out
+}
+
+#[inline]
+fn white_over_transparent(ta: u32, shadow: u32) -> u32 {
+    let ta = ta.min(255);
+    let a = if shadow > 0 {
+        (ta + (shadow.min(255) * (255 - ta)) / 255).min(255)
+    } else {
+        ta
+    };
+    (a << 24) | (ta * 0x01_0101)
 }
 
 fn paint_archive_region(
     pixels: &mut [u32],
     w: i32,
     h: i32,
-    backdrop: u32,
     st: &ArchiveState,
     anim_ms: f32,
     sung: f32,
@@ -1757,7 +1596,7 @@ fn paint_archive_region(
                 draw_dots(
                     pixels, w, h,
                     st.dots_x as f32, cy as f32, st.dot_r, st.dot_gap,
-                    pos_ms, st.solo_ms, Some(&st.bg_rows), backdrop, false,
+                    pos_ms, st.solo_ms, None, 0, false,
                 );
             }
             continue;
@@ -1786,7 +1625,6 @@ fn paint_archive_region(
             for sy in sy0..sy1 {
                 let py = top + sy;
                 let fade = edge_fade(py, h) * cur_alpha;
-                let c = st.bg_rows[py as usize];
                 let s_off = (sy * sw) as usize;
                 let d_off = (py * w + st.strip_x) as usize;
                 for sx in 0..x_limit as usize {
@@ -1802,7 +1640,8 @@ fn paint_archive_region(
                     }
                     let ta = (v * fade) as u32;
                     if ta > 0 {
-                        pixels[d_off + sx] = composite_px(c[0], c[1], c[2], backdrop, ta, false);
+                        let sh = (ta as f32 * AT_SHADOW_ALPHA) as u32;
+                        pixels[d_off + sx] = white_over_transparent(ta, sh);
                     }
                 }
             }
@@ -1861,7 +1700,6 @@ fn paint_archive_region(
             for sy in sy0..sy1 {
                 let py = top + sy;
                 let fade = edge_fade(py, h) * active_alpha;
-                let c = st.bg_rows[py as usize];
                 let s_off = (sy * sw) as usize;
                 let d_off = (py * w + st.strip_x) as usize;
 
@@ -1915,6 +1753,7 @@ fn paint_archive_region(
                             a = m_blur * blur_t;
                         }
                     }
+                    let mut gw_val = 0.0f32;
                     if let Some((ri, _, _)) = glow_match {
                         let gw = row_waves[ri].1[sx];
                         if gw > 0.005 {
@@ -1925,7 +1764,8 @@ fn paint_archive_region(
                                 strip.glow_mask[idx] as f32
                             };
                             if gm > 0.0 {
-                                a = (a + gm * AT_GLOW_ALPHA * gw).min(255.0);
+                                gw_val = gm * AT_GLOW_ALPHA * gw;
+                                a = (a + gw_val).min(255.0);
                             }
                         }
                     }
@@ -1934,7 +1774,9 @@ fn paint_archive_region(
                     }
                     let ta = (a * fade) as u32;
                     if ta > 0 {
-                        pixels[d_off + sx] = composite_px(c[0], c[1], c[2], backdrop, ta, false);
+                        // Subtle shadow only behind solid text (not around glow) for readability on bright wallpapers.
+                        let sh = if gw_val <= 1.0 { (ta as f32 * AT_SHADOW_ALPHA) as u32 } else { 0 };
+                        pixels[d_off + sx] = white_over_transparent(ta, sh);
                     }
                 }
             }
@@ -2048,9 +1890,8 @@ mod tests {
         assert!(blurred[12] > 0 && blurred[12] < 255);
         assert!(blurred[11] > 0 && blurred[7] > 0);
 
-        // Cover tint produces dark-to-darker gradient preserving hue.
-        let grad = gradient_from_rgb([200, 30, 60]);
-        assert!(grad[0][0] > grad[0][1] && grad[0][0] > grad[1][0] && grad[1][0] > grad[2][0]);
+        // Smooth scroll easing starts gently (no big jump in first 100ms) and lands cleanly.
+        assert!(fast_out_slow_in(0.15) < 0.25 && (fast_out_slow_in(1.0) - 1.0).abs() < 1e-4);
 
         // Syllable lift rises smoothly to peak and settles back to 0.
         assert_eq!(span_lift(0.0, 100.0, 300.0), 0.0);
