@@ -1105,7 +1105,7 @@ impl Canvas {
                         let mut col_lift = if *archive_taskbar && *max_lift > 0.0 { vec![0.0f32; w as usize] } else { vec![] };
                         let mut col_glow = if *archive_taskbar && !glow_mask.is_empty() { vec![0.0f32; w as usize] } else { vec![] };
                         if !col_lift.is_empty() || !col_glow.is_empty() {
-                            let feather = ((3.0 * *scale).round() as i32).max(2);
+                            let feather = ((9.0 * *scale).round() as i32).max(6);
                             for cs in &row.chars {
                                 let norm = char_lift(pos_ms, cs.start_ms, cs.end_ms);
                                 if norm <= 0.005 {
@@ -1123,14 +1123,15 @@ impl Canvas {
                                     let g0 = (cs.x0 - feather).max(0);
                                     let g1 = (cs.x1 + feather).min(w);
                                     for gx in g0..g1 {
-                                        let falloff = if gx < cs.x0 {
-                                            1.0 - (cs.x0 - gx) as f32 / feather as f32
+                                        let t = if gx < cs.x0 {
+                                            (cs.x0 - gx) as f32 / feather as f32
                                         } else if gx >= cs.x1 {
-                                            1.0 - (gx - cs.x1 + 1) as f32 / feather as f32
+                                            (gx - cs.x1 + 1) as f32 / feather as f32
                                         } else {
-                                            1.0
+                                            0.0
                                         };
-                                        let g = norm * falloff.clamp(0.0, 1.0);
+                                        let c = (t.clamp(0.0, 1.0) * std::f32::consts::FRAC_PI_2).cos();
+                                        let g = norm * c * c;
                                         let slot = &mut col_glow[gx as usize];
                                         if g > *slot {
                                             *slot = g;
@@ -1152,8 +1153,9 @@ impl Canvas {
                                 let mut a = (m * (unsung + (1.0 - unsung) * lit)) as u32;
                                 let gw = if col_glow.is_empty() { 0.0 } else { col_glow[px as usize] };
                                 if gw > 0.005 {
-                                    let gm = if lift > 0.01 {
-                                        sample_y(glow_mask, w as usize, y_start, bottom, px as usize, py as f32 + lift)
+                                    let glift = gw * *max_lift;
+                                    let gm = if glift > 0.01 {
+                                        sample_y(glow_mask, w as usize, y_start, bottom, px as usize, py as f32 + glift)
                                     } else {
                                         glow_mask[i] as f32
                                     };
@@ -1702,7 +1704,7 @@ fn paint_archive_region(
         } else {
             // Active strip: crisp word-by-word liquid sweep + per-char wave lift & wave-only glow + steady translation.
             let lift_pad = st.max_lift.ceil() as i32;
-            let feather = (10.0 * st.scale).round().max(4.0) as i32;
+            let feather = (30.0 * st.scale).round().max(12.0) as i32;
             let row_waves: Vec<(Vec<f32>, Vec<f32>)> = strip
                 .rows
                 .iter()
@@ -1725,14 +1727,15 @@ fn paint_archive_region(
                         let g0 = (cs.x0 - feather).max(0);
                         let g1 = (cs.x1 + feather).min(x_limit);
                         for gx in g0..g1 {
-                            let falloff = if gx < cs.x0 {
-                                1.0 - (cs.x0 - gx) as f32 / feather as f32
+                            let t = if gx < cs.x0 {
+                                (cs.x0 - gx) as f32 / feather as f32
                             } else if gx >= cs.x1 {
-                                1.0 - (gx - cs.x1 + 1) as f32 / feather as f32
+                                (gx - cs.x1 + 1) as f32 / feather as f32
                             } else {
-                                1.0
+                                0.0
                             };
-                            let g = norm * falloff.clamp(0.0, 1.0);
+                            let c = (t.clamp(0.0, 1.0) * std::f32::consts::FRAC_PI_2).cos();
+                            let g = norm * c * c;
                             let slot = &mut glows[gx as usize];
                             if g > *slot {
                                 *slot = g;
@@ -1790,9 +1793,9 @@ fn paint_archive_region(
                     if let Some((ri, _, _)) = glow_match {
                         let gw = row_waves[ri].1[sx];
                         if gw > 0.005 {
-                            let lift = row_waves[ri].0[sx];
-                            let gm = if lift > 0.01 {
-                                sample_y(&strip.glow_mask, sw as usize, 0, strip.h, sx, sy as f32 + lift)
+                            let glift = gw * st.max_lift;
+                            let gm = if glift > 0.01 {
+                                sample_y(&strip.glow_mask, sw as usize, 0, strip.h, sx, sy as f32 + glift)
                             } else {
                                 strip.glow_mask[idx] as f32
                             };
