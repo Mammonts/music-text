@@ -40,24 +40,24 @@ const AT_UNSUNG: f32 = 0.35;
 const AT_TRANS_SCALE: f32 = 0.56;
 const AT_TRANS_ALPHA: f32 = 0.60;
 const AT_TRANS_GAP: f32 = 0.20;
-const AT_INACTIVE_SCALE: f32 = 0.95;
 const AT_GLOW_ALPHA: f32 = 0.45;
 const AT_SHADOW_ALPHA: f32 = 0.38;
 const AT_BACKDROP: u32 = 0;
 const AT_SCROLL_MS: f32 = 680.0;
-const AT_STAGGER_MS: f32 = 28.0;
+const AT_STAGGER_MS: f32 = 24.0;
 const AT_ALPHA_IN_MS: f32 = 380.0;
 const AT_ALPHA_OUT_MS: f32 = 540.0;
 const AT_BLUR_TRANS_MS: f32 = 340.0;
 const AT_LIFT_SETTLE_MS: f32 = 340.0;
 
-fn dist_alpha(dist: i32) -> f32 {
-    match dist {
+/// Target opacity by signed relative line index. `rel <= -3` fades to 0 so top lines exit smoothly.
+fn rel_alpha(rel: i32) -> f32 {
+    match rel {
         0 => 1.0,
-        1 => 0.52,
-        2 => 0.30,
-        3 => 0.18,
-        4 => 0.10,
+        -1 | 1 => 0.52,
+        -2 | 2 => 0.28,
+        3 => 0.16,
+        4 => 0.08,
         _ => 0.0,
     }
 }
@@ -1341,8 +1341,8 @@ unsafe fn build_archive_fullscreen(
 
         for entry in &at.entries {
             let dist = entry.rel.abs();
-            let alpha_to = dist_alpha(dist);
-            let alpha_from = if scroll_dir != 0 { dist_alpha((entry.rel + scroll_dir).abs()) } else { alpha_to };
+            let alpha_to = rel_alpha(entry.rel);
+            let alpha_from = if scroll_dir != 0 { rel_alpha(entry.rel + scroll_dir) } else { alpha_to };
             if entry.rel == 0 && entry.text.is_empty() {
                 is_solo = true;
                 strips.push(ArchiveStrip {
@@ -1363,7 +1363,8 @@ unsafe fn build_archive_fullscreen(
                 });
                 continue;
             }
-            let font_sz = if dist == 0 { base_font } else { base_font * AT_INACTIVE_SCALE };
+            // Keep identical font size across active and inactive lines so text never re-wraps and shifts Y on transition.
+            let font_sz = base_font;
             let trans_sz = (font_sz * AT_TRANS_SCALE).max(12.0 * scale);
             let trans_gap = (font_sz * AT_TRANS_GAP).round() as i32;
 
@@ -1535,8 +1536,17 @@ unsafe fn build_archive_fullscreen(
             }
         }
 
+        // Use the exact height of the strip that just left y_anchor so t=0 matches the previous frame pixel-for-pixel.
+        let exact_scroll_from = if scroll_dir > 0 {
+            strips.iter().find(|s| s.rel == -1).map(|s| (s.content_h + entry_gap) as f32).unwrap_or(scroll_from)
+        } else if scroll_dir < 0 {
+            strips.iter().find(|s| s.rel == 0).map(|s| -((s.content_h + entry_gap) as f32)).unwrap_or(scroll_from)
+        } else {
+            0.0
+        };
+
         let max_stagger = strips.len().saturating_sub(1) as f32 * AT_STAGGER_MS;
-        let scroll_end_ms = if scroll_dir != 0 && scroll_from.abs() > 0.5 {
+        let scroll_end_ms = if scroll_dir != 0 && exact_scroll_from.abs() > 0.5 {
             (AT_SCROLL_MS + max_stagger).max(AT_ALPHA_OUT_MS)
         } else {
             0.0
@@ -1553,7 +1563,7 @@ unsafe fn build_archive_fullscreen(
             dots_y: y_anchor + (base_font * 0.52).round() as i32,
             dot_r,
             dot_gap: dot_r * 3.4,
-            scroll_from,
+            scroll_from: exact_scroll_from,
             scroll_dir,
             scroll_started: Instant::now(),
             scroll_end_ms,

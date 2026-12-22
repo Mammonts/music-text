@@ -232,7 +232,8 @@ function archivePayload(list, line, position, track, mode) {
   if (line) {
     const cur = real.indexOf(line);
     slot = cur >= 0 ? cur * 2 : 0;
-    for (let rel = -2; rel <= 4; rel++) {
+    // Include rel=-3 so the old top line (-2) smoothly scrolls and fades out to 0 instead of popping off.
+    for (let rel = -3; rel <= 4; rel++) {
       const item = cur >= 0 ? real[cur + rel] : null;
       if (!item) continue;
       const [t, u] = pairOf(item, mode);
@@ -246,7 +247,7 @@ function archivePayload(list, line, position, track, mode) {
     soloMs = next ? Math.max(1000, Math.round(next.start - soloStart)) : 0;
     offsetMs = soloMs ? Math.max(0, Math.round(position - soloStart)) : 0;
     slot = (nextIdx >= 0 ? nextIdx : real.length) * 2 - 1;
-    for (let rel = -2; rel <= -1; rel++) {
+    for (let rel = -3; rel <= -1; rel++) {
       const idx = (nextIdx >= 0 ? nextIdx : real.length) + rel;
       if (idx < 0 || idx >= real.length) continue;
       const [t, u] = pairOf(real[idx], mode);
