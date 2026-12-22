@@ -46,9 +46,24 @@ const AT_TRANS_GAP: f32 = 0.20;
 const AT_INACTIVE_SCALE: f32 = 0.95;
 const AT_GLOW_ALPHA: f32 = 0.45;
 const AT_BACKDROP: u32 = 232;
-const AT_SCROLL_MS: f32 = 320.0;
+const AT_SCROLL_MS: f32 = 560.0;
+const AT_STAGGER_MS: f32 = 32.0;
+const AT_ALPHA_IN_MS: f32 = 330.0;
+const AT_ALPHA_OUT_MS: f32 = 500.0;
+const AT_BLUR_TRANS_MS: f32 = 300.0;
 const AT_LIFT_SETTLE_MS: f32 = 340.0;
 const AT_FALLBACK_BG: [[u8; 3]; 3] = [[0x20, 0x20, 0x20], [0x14, 0x14, 0x14], [0x05, 0x05, 0x05]];
+
+fn dist_alpha(dist: i32) -> f32 {
+    match dist {
+        0 => 1.0,
+        1 => 0.52,
+        2 => 0.30,
+        3 => 0.18,
+        4 => 0.10,
+        _ => 0.0,
+    }
+}
 
 static ROW: Mutex<String> = Mutex::new(String::new());
 thread_local! {
@@ -400,15 +415,20 @@ unsafe fn place(hwnd: HWND) {
                 } else {
                     AT_FALLBACK_BG
                 };
-                let scroll_from = match (&line.archive, line.screen, s.last_slot) {
-                    (Some(at), true, Some((seq, prev_slot, step_h)))
-                        if seq == at.song_seq && at.slot > prev_slot && at.slot - prev_slot <= 2 =>
-                    {
-                        step_h as f32
+                let (scroll_from, scroll_dir) = match (&line.archive, line.screen, s.last_slot) {
+                    (Some(at), true, Some((seq, prev_slot, step_h))) if seq == at.song_seq => {
+                        let delta = at.slot - prev_slot;
+                        if (1..=2).contains(&delta) {
+                            (step_h as f32, 1)
+                        } else if (-2..=-1).contains(&delta) {
+                            (-(step_h as f32), -1)
+                        } else {
+                            (0.0, 0)
+                        }
                     }
-                    _ => 0.0,
+                    _ => (0.0, 0),
                 };
-                s.canvas = Canvas::new(line, place, scale, gradient, scroll_from);
+                s.canvas = Canvas::new(line, place, scale, gradient, scroll_from, scroll_dir);
                 if let (Some(at), true, Some(c)) = (&line.archive, line.screen, &s.canvas) {
                     s.last_slot = Some((at.song_seq, at.slot, c.active_step_h()));
                 } else if line.archive.is_none() || !line.screen {
@@ -446,7 +466,7 @@ unsafe fn place_cross(hwnd: HWND, visible: bool) -> HWND {
                 let (screen, scale) = primary_screen();
                 let side = (CROSS_SIZE as f32 * scale) as i32;
                 let line = Line::parse("56\t0\t0\t0\t\t×\t");
-                s.cross = line.and_then(|l| Canvas::new(&l, (screen.right - side, 0, side, side, false), scale, AT_FALLBACK_BG, 0.0));
+                s.cross = line.and_then(|l| Canvas::new(&l, (screen.right - side, 0, side, side, false), scale, AT_FALLBACK_BG, 0.0, 0));
                 if let Some(cross) = &mut s.cross {
                     // A visible background makes the whole square clickable.
                     cross.backdrop = 128;
@@ -855,8 +875,10 @@ struct ArchiveStrip {
     pad: i32,
     w: i32,
     h: i32,
-    /// For inactive strips: blurred + alpha-weighted combined mask. For active: crisp primary mask.
+    /// For inactive strips: blurred mask (unscaled by distance alpha). For active: crisp primary mask.
     mask: Vec<u8>,
+    /// Transition mask: for leaving active (`rel == -1`) unblurred mask; for entering active (`rel == 0`) 2px blurred mask.
+    trans_blur_mask: Vec<u8>,
     /// Active strip only: blurred glow mask of primary text.
     glow_mask: Vec<u8>,
     /// Active strip only: crisp translation mask rendered at 56% size.
@@ -866,6 +888,8 @@ struct ArchiveStrip {
     row_height: i32,
     /// Content height without blur padding (used for stacking & scroll step).
     content_h: i32,
+    alpha_from: f32,
+    alpha_to: f32,
 }
 
 struct ArchiveState {
@@ -881,6 +905,8 @@ struct ArchiveState {
     dot_r: f32,
     dot_gap: f32,
     scroll_from: f32,
+    scroll_dir: i32,
+    scroll_end_ms: f32,
     scroll_settled: bool,
     entry_gap: i32,
     max_lift: f32,
@@ -928,6 +954,7 @@ impl Canvas {
         scale: f32,
         gradient: [[u8; 3]; 3],
         scroll_from: f32,
+        scroll_dir: i32,
     ) -> Option<Canvas> {
         unsafe {
             let (_, _, w, h, _) = place;
@@ -955,7 +982,7 @@ impl Canvas {
             SetBkMode(dc, TRANSPARENT as i32);
 
             if let (Some(at), true) = (&line.archive, line.screen) {
-                let state = build_archive_fullscreen(w, h, scale, at, &line.points, gradient, scroll_from);
+                let state = build_archive_fullscreen(w, h, scale, at, &line.points, gradient, scroll_from, scroll_dir);
                 return Some(Canvas {
                     place,
                     dc,
@@ -1213,23 +1240,15 @@ impl Canvas {
 
             Mode::Archive(st) => {
                 let old = self.painted.replace(sung);
-                let scroll_t = if st.scroll_from.abs() > 0.5 {
-                    (elapsed_ms / AT_SCROLL_MS).clamp(0.0, 1.0)
-                } else {
-                    1.0
-                };
-                let ease = 1.0 - (1.0 - scroll_t).powi(3);
-                let scroll_y = (st.scroll_from * (1.0 - ease)).round() as i32;
                 let scrolling = !st.scroll_settled;
                 let lifting = !st.solo && pos_ms < st.settle_end_ms;
-                if scroll_t >= 1.0 {
+                if scrolling && elapsed_ms >= st.scroll_end_ms {
                     st.scroll_settled = true;
-                } else {
+                }
+                if !st.scroll_settled || lifting {
                     animating = true;
                 }
-                if lifting {
-                    animating = true;
-                }
+                let anim_ms = if st.scroll_settled { st.scroll_end_ms } else { elapsed_ms };
 
                 if old.is_none() {
                     // Paint full screen gradient backdrop once.
@@ -1239,10 +1258,10 @@ impl Canvas {
                         let row_start = (py * w) as usize;
                         pixels[row_start..row_start + w as usize].fill(px_val);
                     }
-                    paint_archive_region(pixels, w, h, self.backdrop, st, scroll_y, sung, pos_ms, 0, h);
+                    paint_archive_region(pixels, w, h, self.backdrop, st, anim_ms, sung, pos_ms, 0, h);
                     dirty = RECT { left: 0, top: 0, right: w, bottom: h };
                 } else if scrolling {
-                    // Smooth vertical glide: repaint only the lyrics column strip.
+                    // Smooth cascaded vertical glide + alpha/blur crossfade: repaint only the lyrics column strip.
                     let x0 = st.strip_x.max(0);
                     let x1 = (st.strip_x + st.strip_w).min(w);
                     for py in 0..h {
@@ -1251,7 +1270,7 @@ impl Canvas {
                         let base = (py * w) as usize;
                         pixels[base + x0 as usize..base + x1 as usize].fill(px_val);
                     }
-                    paint_archive_region(pixels, w, h, self.backdrop, st, scroll_y, sung, pos_ms, 0, h);
+                    paint_archive_region(pixels, w, h, self.backdrop, st, anim_ms, sung, pos_ms, 0, h);
                     dirty = RECT { left: x0, top: 0, right: x1, bottom: h };
                 } else if st.solo {
                     // Repaint only the small breathing dots bounding box.
@@ -1285,7 +1304,7 @@ impl Canvas {
                             let base = (py * w) as usize;
                             pixels[base + x0 as usize..base + x1 as usize].fill(px_val);
                         }
-                        paint_archive_region(pixels, w, h, self.backdrop, st, 0, sung, pos_ms, y0, y1);
+                        paint_archive_region(pixels, w, h, self.backdrop, st, anim_ms, sung, pos_ms, y0, y1);
                         dirty = RECT { left: x0, top: y0, right: x1, bottom: y1 };
                     }
                 }
@@ -1459,6 +1478,7 @@ unsafe fn build_archive_fullscreen(
     points: &[(f32, f32)],
     gradient: [[u8; 3]; 3],
     scroll_from: f32,
+    scroll_dir: i32,
 ) -> ArchiveState {
     unsafe {
         let base_font = (h as f32 * 0.048).clamp(30.0 * scale, 64.0 * scale);
@@ -1472,7 +1492,8 @@ unsafe fn build_archive_fullscreen(
         let text_x = left_pad - strip_x;
         let strip_w = (content_w + text_x + margin).min(w - strip_x);
         let entry_gap = (base_font * 0.72).round() as i32;
-        let y_anchor = (h as f32 * 0.30).round() as i32;
+        let y_anchor = (h as f32 * 0.34).round() as i32;
+        let focus_blur_r = (2.0 * scale).round().max(1.0) as usize;
 
         let measure_dc = CreateCompatibleDC(null_mut());
         let mut strips: Vec<ArchiveStrip> = Vec::new();
@@ -1481,6 +1502,8 @@ unsafe fn build_archive_fullscreen(
 
         for entry in &at.entries {
             let dist = entry.rel.abs();
+            let alpha_to = dist_alpha(dist);
+            let alpha_from = if scroll_dir != 0 { dist_alpha((entry.rel + scroll_dir).abs()) } else { alpha_to };
             if entry.rel == 0 && entry.text.is_empty() {
                 is_solo = true;
                 strips.push(ArchiveStrip {
@@ -1490,11 +1513,14 @@ unsafe fn build_archive_fullscreen(
                     w: strip_w,
                     h: 0,
                     mask: vec![],
+                    trans_blur_mask: vec![],
                     glow_mask: vec![],
                     trans_mask: vec![],
                     rows: vec![],
                     row_height: 0,
                     content_h: (base_font * 1.05).round() as i32,
+                    alpha_from,
+                    alpha_to,
                 });
                 continue;
             }
@@ -1527,7 +1553,7 @@ unsafe fn build_archive_fullscreen(
 
             let blur_r = match dist {
                 0 => 0,
-                1 => (2.0 * scale).round() as usize,
+                1 => focus_blur_r,
                 2 => (5.0 * scale).round() as usize,
                 _ => (10.0 * scale).round() as usize,
             };
@@ -1556,6 +1582,11 @@ unsafe fn build_archive_fullscreen(
                     DeleteObject(f);
                 });
                 let glow_mask = box_blur(&mask, strip_w as usize, sh as usize, glow_r);
+                let trans_blur_mask = if scroll_dir != 0 {
+                    box_blur(&mask, strip_w as usize, sh as usize, focus_blur_r)
+                } else {
+                    vec![]
+                };
                 let trans_mask = if !trans_rows.is_empty() {
                     let ty0 = pad + main_total_h + trans_gap;
                     render_mask_dib(strip_w, sh, |dc| {
@@ -1578,11 +1609,14 @@ unsafe fn build_archive_fullscreen(
                     w: strip_w,
                     h: sh,
                     mask,
+                    trans_blur_mask,
                     glow_mask,
                     trans_mask,
                     rows,
                     row_height: main_rh,
                     content_h,
+                    alpha_from,
+                    alpha_to,
                 });
             } else {
                 let main_mask = render_mask_dib(strip_w, sh, |dc| {
@@ -1616,25 +1650,22 @@ unsafe fn build_archive_fullscreen(
                     }
                 }
                 let blurred = box_blur(&combined, strip_w as usize, sh as usize, blur_r);
-                let line_alpha = match dist {
-                    1 => 0.52,
-                    2 => 0.30,
-                    3 => 0.18,
-                    _ => 0.10,
-                };
-                let final_mask = blurred.into_iter().map(|v| (v as f32 * line_alpha) as u8).collect();
+                let leaving_active = scroll_dir != 0 && entry.rel == -scroll_dir;
                 strips.push(ArchiveStrip {
                     rel: entry.rel,
                     y_base: y_anchor,
                     pad,
                     w: strip_w,
                     h: sh,
-                    mask: final_mask,
+                    mask: blurred,
+                    trans_blur_mask: if leaving_active { combined } else { vec![] },
                     glow_mask: vec![],
                     trans_mask: vec![],
                     rows: vec![],
                     row_height: 0,
                     content_h,
+                    alpha_from,
+                    alpha_to,
                 });
             }
         }
@@ -1659,6 +1690,13 @@ unsafe fn build_archive_fullscreen(
             }
         }
 
+        let max_stagger = strips.len().saturating_sub(1) as f32 * AT_STAGGER_MS;
+        let scroll_end_ms = if scroll_dir != 0 && scroll_from.abs() > 0.5 {
+            (AT_SCROLL_MS + max_stagger).max(AT_ALPHA_OUT_MS)
+        } else {
+            0.0
+        };
+
         let dot_r = (base_font * 0.17).clamp(6.0, 12.0 * scale);
         ArchiveState {
             bg_rows: bg_rows_for(h, gradient),
@@ -1672,7 +1710,9 @@ unsafe fn build_archive_fullscreen(
             dot_r,
             dot_gap: dot_r * 3.4,
             scroll_from,
-            scroll_settled: scroll_from.abs() <= 0.5,
+            scroll_dir,
+            scroll_end_ms,
+            scroll_settled: scroll_end_ms <= 0.0,
             entry_gap,
             max_lift,
             settle_end_ms,
@@ -1681,20 +1721,36 @@ unsafe fn build_archive_fullscreen(
     }
 }
 
+fn fast_out_slow_in(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(4)
+}
+
 fn paint_archive_region(
     pixels: &mut [u32],
     w: i32,
     h: i32,
     backdrop: u32,
     st: &ArchiveState,
-    scroll_y: i32,
+    anim_ms: f32,
     sung: f32,
     pos_ms: f32,
     clip_y0: i32,
     clip_y1: i32,
 ) {
     let edge = (16.0 * st.scale).max(10.0);
-    for strip in &st.strips {
+    let count = st.strips.len();
+    for (idx_in_list, strip) in st.strips.iter().enumerate() {
+        let scroll_y = if st.scroll_settled || st.scroll_dir == 0 {
+            0
+        } else {
+            let order = if st.scroll_dir > 0 { idx_in_list } else { count - 1 - idx_in_list };
+            let delay = order as f32 * AT_STAGGER_MS;
+            let t = ((anim_ms - delay) / AT_SCROLL_MS).clamp(0.0, 1.0);
+            let ease = fast_out_slow_in(t);
+            (st.scroll_from * (1.0 - ease)).round() as i32
+        };
+
         if strip.rel == 0 && st.solo {
             let cy = st.dots_y + scroll_y;
             if cy + (st.dot_r * 2.0) as i32 >= clip_y0 && cy - (st.dot_r * 2.0) as i32 <= clip_y1 {
@@ -1716,25 +1772,49 @@ fn paint_archive_region(
         let x_limit = (w - st.strip_x).min(sw);
 
         if strip.rel != 0 {
+            let alpha_dur = if strip.alpha_to < strip.alpha_from { AT_ALPHA_OUT_MS } else { AT_ALPHA_IN_MS };
+            let at = if st.scroll_settled { 1.0 } else { fast_out_slow_in(anim_ms / alpha_dur) };
+            let cur_alpha = strip.alpha_from + (strip.alpha_to - strip.alpha_from) * at;
+            if cur_alpha <= 0.004 {
+                continue;
+            }
+            let blur_mix = if !strip.trans_blur_mask.is_empty() && !st.scroll_settled {
+                fast_out_slow_in(anim_ms / AT_BLUR_TRANS_MS)
+            } else {
+                1.0
+            };
             for sy in sy0..sy1 {
                 let py = top + sy;
-                let fade = edge_fade(py, h);
+                let fade = edge_fade(py, h) * cur_alpha;
                 let c = st.bg_rows[py as usize];
                 let s_off = (sy * sw) as usize;
                 let d_off = (py * w + st.strip_x) as usize;
                 for sx in 0..x_limit as usize {
-                    let v = strip.mask[s_off + sx];
-                    if v == 0 {
+                    let v = if blur_mix < 0.999 {
+                        let sharp = strip.trans_blur_mask[s_off + sx] as f32;
+                        let blurred = strip.mask[s_off + sx] as f32;
+                        sharp + (blurred - sharp) * blur_mix
+                    } else {
+                        strip.mask[s_off + sx] as f32
+                    };
+                    if v <= 0.5 {
                         continue;
                     }
-                    let ta = (v as f32 * fade) as u32;
+                    let ta = (v * fade) as u32;
                     if ta > 0 {
                         pixels[d_off + sx] = composite_px(c[0], c[1], c[2], backdrop, ta, false);
                     }
                 }
             }
         } else {
-            // Active strip: crisp word-by-word liquid sweep + per-char wave lift & wave-only glow + steady translation.
+            // Active strip: smooth focus-in (blur->sharp, 0.52->1.0) + syllable wave lift & glow + steady translation.
+            let focus_t = if st.scroll_settled { 1.0 } else { fast_out_slow_in(anim_ms / AT_ALPHA_IN_MS) };
+            let blur_t = if !strip.trans_blur_mask.is_empty() && !st.scroll_settled {
+                1.0 - fast_out_slow_in(anim_ms / AT_BLUR_TRANS_MS)
+            } else {
+                0.0
+            };
+            let active_alpha = strip.alpha_from + (strip.alpha_to - strip.alpha_from) * focus_t;
             let lift_pad = st.max_lift.ceil() as i32;
             let feather = (30.0 * st.scale).round().max(12.0) as i32;
             let row_waves: Vec<(Vec<f32>, Vec<f32>)> = strip
@@ -1780,7 +1860,7 @@ fn paint_archive_region(
 
             for sy in sy0..sy1 {
                 let py = top + sy;
-                let fade = edge_fade(py, h);
+                let fade = edge_fade(py, h) * active_alpha;
                 let c = st.bg_rows[py as usize];
                 let s_off = (sy * sw) as usize;
                 let d_off = (py * w + st.strip_x) as usize;
@@ -1810,16 +1890,29 @@ fn paint_archive_region(
                     let mut a = 0.0f32;
                     if let Some((ri, r, fill)) = row_match {
                         let lift = row_waves[ri].0[sx];
-                        let m = if lift > 0.01 {
+                        let m_sharp = if lift > 0.01 {
                             sample_y(&strip.mask, sw as usize, r.top, (r.top + strip.row_height).min(strip.h), sx, sy as f32 + lift)
                         } else if sy >= r.top {
                             strip.mask[idx] as f32
                         } else {
                             0.0
                         };
+                        let m = if blur_t > 0.005 {
+                            let m_blur = strip.trans_blur_mask[idx] as f32;
+                            m_sharp + (m_blur - m_sharp) * blur_t
+                        } else {
+                            m_sharp
+                        };
                         if m > 0.0 {
                             let lit = ((fill - sx as f32) / edge + 0.5).clamp(0.0, 1.0);
-                            a = m * (AT_UNSUNG + (1.0 - AT_UNSUNG) * lit);
+                            // While arriving from inactive (blur_t > 0), start from uniform brightness and blend into karaoke unsung.
+                            let base_unsung = AT_UNSUNG + (1.0 - AT_UNSUNG) * (1.0 - focus_t) * 0.65;
+                            a = m * (base_unsung + (1.0 - base_unsung) * lit);
+                        }
+                    } else if blur_t > 0.005 {
+                        let m_blur = strip.trans_blur_mask[idx] as f32;
+                        if m_blur > 0.0 {
+                            a = m_blur * blur_t;
                         }
                     }
                     if let Some((ri, _, _)) = glow_match {
