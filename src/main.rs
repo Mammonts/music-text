@@ -689,6 +689,10 @@ unsafe fn make_font(px_height: i32, weight: i32, face: *const u16) -> HFONT {
     }
 }
 
+fn tracking_px(font_px: f32) -> i32 {
+    if font_px < 20.0 { 0 } else { -(font_px * 0.032).round().max(1.0) as i32 }
+}
+
 unsafe fn layout_wrapped(dc: HDC, text: &[u16], max_w: i32) -> (i32, Vec<(usize, Vec<i32>)>) {
     unsafe {
         let mut metrics = zeroed();
@@ -1203,6 +1207,7 @@ unsafe fn build_archive_taskbar(w: i32, h: i32, scale: f32, line: &Line, at: &Ar
             let p_px = (size as f32 * scale) as i32;
             let f_main = make_font(p_px, FW_BOLD as i32, w!("IBM Plex Sans"));
             let old = SelectObject(measure_dc, f_main);
+            SetTextCharacterExtra(measure_dc, tracking_px(p_px as f32));
             let (rh, prows) = layout_wrapped(measure_dc, &line.text, width);
             SelectObject(measure_dc, old);
             DeleteObject(f_main);
@@ -1211,6 +1216,7 @@ unsafe fn build_archive_taskbar(w: i32, h: i32, scale: f32, line: &Line, at: &Ar
                 let t_px = ((p_px as f32 * AT_TRANS_SCALE).round() as i32).max((9.0 * scale) as i32);
                 let f_tr = make_font(t_px, FW_SEMIBOLD as i32, w!("IBM Plex Sans SmBld"));
                 let old2 = SelectObject(measure_dc, f_tr);
+                SetTextCharacterExtra(measure_dc, tracking_px(t_px as f32));
                 let (trh, trs) = layout_wrapped(measure_dc, &line.translation, width);
                 SelectObject(measure_dc, old2);
                 DeleteObject(f_tr);
@@ -1244,6 +1250,7 @@ unsafe fn build_archive_taskbar(w: i32, h: i32, scale: f32, line: &Line, at: &Ar
         let mask = render_mask_dib(w, h, |dc| {
             let f = make_font(p_px, FW_BOLD as i32, w!("IBM Plex Sans"));
             let old = SelectObject(dc, f);
+            SetTextCharacterExtra(dc, tracking_px(p_px as f32));
             for (idx, (first, edges)) in primary_rows.into_iter().enumerate() {
                 let rw = *edges.last().unwrap_or(&0);
                 let left = (w - rw) / 2;
@@ -1265,6 +1272,7 @@ unsafe fn build_archive_taskbar(w: i32, h: i32, scale: f32, line: &Line, at: &Ar
             render_mask_dib(w, h, |dc| {
                 let f = make_font(t_px, FW_SEMIBOLD as i32, w!("IBM Plex Sans SmBld"));
                 let old = SelectObject(dc, f);
+                SetTextCharacterExtra(dc, tracking_px(t_px as f32));
                 for (idx, (first, edges)) in trans_rows.into_iter().enumerate() {
                     let rw = *edges.last().unwrap_or(&0);
                     let left = (w - rw) / 2;
@@ -1361,6 +1369,7 @@ unsafe fn build_archive_fullscreen(
 
             let f_main = make_font(font_sz.round() as i32, FW_BOLD as i32, w!("IBM Plex Sans"));
             let old = SelectObject(measure_dc, f_main);
+            SetTextCharacterExtra(measure_dc, tracking_px(font_sz));
             let (main_rh, main_rows) = layout_wrapped(measure_dc, &entry.text, content_w);
             SelectObject(measure_dc, old);
             DeleteObject(f_main);
@@ -1368,6 +1377,7 @@ unsafe fn build_archive_fullscreen(
             let (trans_rh, trans_rows) = if !entry.translation.is_empty() {
                 let f_tr = make_font(trans_sz.round() as i32, FW_SEMIBOLD as i32, w!("IBM Plex Sans SmBld"));
                 let old2 = SelectObject(measure_dc, f_tr);
+                SetTextCharacterExtra(measure_dc, tracking_px(trans_sz));
                 let res = layout_wrapped(measure_dc, &entry.translation, content_w);
                 SelectObject(measure_dc, old2);
                 DeleteObject(f_tr);
@@ -1400,6 +1410,7 @@ unsafe fn build_archive_fullscreen(
                 let mask = render_mask_dib(strip_w, sh, |dc| {
                     let f = make_font(font_sz.round() as i32, FW_BOLD as i32, w!("IBM Plex Sans"));
                     let old = SelectObject(dc, f);
+                    SetTextCharacterExtra(dc, tracking_px(font_sz));
                     for (idx, (first, edges)) in main_rows.into_iter().enumerate() {
                         let top = pad + main_step * idx as i32;
                         TextOutW(dc, text_x, top, entry.text[first..].as_ptr(), edges.len() as i32);
@@ -1423,6 +1434,7 @@ unsafe fn build_archive_fullscreen(
                     render_mask_dib(strip_w, sh, |dc| {
                         let f = make_font(trans_sz.round() as i32, FW_SEMIBOLD as i32, w!("IBM Plex Sans SmBld"));
                         let old = SelectObject(dc, f);
+                        SetTextCharacterExtra(dc, tracking_px(trans_sz));
                         for (idx, (first, edges)) in trans_rows.into_iter().enumerate() {
                             let top = ty0 + trans_step * idx as i32;
                             TextOutW(dc, text_x, top, entry.translation[first..].as_ptr(), edges.len() as i32);
@@ -1453,6 +1465,7 @@ unsafe fn build_archive_fullscreen(
                 let main_mask = render_mask_dib(strip_w, sh, |dc| {
                     let f = make_font(font_sz.round() as i32, FW_BOLD as i32, w!("IBM Plex Sans"));
                     let old = SelectObject(dc, f);
+                    SetTextCharacterExtra(dc, tracking_px(font_sz));
                     for (idx, (first, edges)) in main_rows.into_iter().enumerate() {
                         let top = pad + main_step * idx as i32;
                         TextOutW(dc, text_x, top, entry.text[first..].as_ptr(), edges.len() as i32);
@@ -1466,6 +1479,7 @@ unsafe fn build_archive_fullscreen(
                     let tr_mask = render_mask_dib(strip_w, sh, |dc| {
                         let f = make_font(trans_sz.round() as i32, FW_SEMIBOLD as i32, w!("IBM Plex Sans SmBld"));
                         let old = SelectObject(dc, f);
+                        SetTextCharacterExtra(dc, tracking_px(trans_sz));
                         for (idx, (first, edges)) in trans_rows.into_iter().enumerate() {
                             let top = ty0 + trans_step * idx as i32;
                             TextOutW(dc, text_x, top, entry.translation[first..].as_ptr(), edges.len() as i32);
