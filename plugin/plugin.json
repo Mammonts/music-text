@@ -1,7 +1,7 @@
 {
   "id": "music-text",
   "name": "Текст пісні на панелі задач",
-  "version": "0.8.10",
+  "version": "0.8.11",
   "description": "Караоке на панелі задач. Відсутні тексти шукає на lrclib.net. Переклад українською через Google Translate (вимкнено типово).",
   "minAppVersion": "3.1.0",
   "repository": "https://github.com/Mammonts/music-text",

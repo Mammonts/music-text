@@ -217,7 +217,8 @@ fn is_vowel_u16(u: u16) -> bool {
 
 /// Splits words into syllables (matching `plugin/index.js`) for ArchiveTune wave-lift.
 fn build_syllable_spans(text: &[u16], first: usize, left: i32, edges: &[i32], points: &[(f32, f32)]) -> Vec<LiftSpan> {
-    let mut out = Vec::new();
+    // Collect word ranges first so we can pad outer glyph overhangs into adjacent spaces without hitting neighbor words.
+    let mut words = Vec::new();
     let mut i = 0;
     while i < edges.len() {
         while i < edges.len() && text.get(first + i) == Some(&(b' ' as u16)) {
@@ -230,7 +231,27 @@ fn build_syllable_spans(text: &[u16], first: usize, left: i32, edges: &[i32], po
         while i < edges.len() && text.get(first + i) != Some(&(b' ' as u16)) {
             i += 1;
         }
-        let w_end = i;
+        words.push((w_start, i));
+    }
+
+    let mut out = Vec::new();
+    for (wi, &(w_start, w_end)) in words.iter().enumerate() {
+        let word_l = left + if w_start == 0 { 0 } else { edges[w_start - 1] };
+        let word_r = left + edges[w_end - 1];
+        let pad_l = if wi == 0 {
+            6
+        } else {
+            let prev_r = left + edges[words[wi - 1].1 - 1];
+            ((word_l - prev_r) / 2).clamp(1, 6)
+        };
+        let pad_r = if wi + 1 == words.len() {
+            6
+        } else {
+            let next_start = words[wi + 1].0;
+            let next_l = left + if next_start == 0 { 0 } else { edges[next_start - 1] };
+            ((next_l - word_r) / 2).clamp(1, 6)
+        };
+
         let mut k = w_start;
         while k < w_end {
             let s_start = k;
@@ -244,8 +265,14 @@ fn build_syllable_spans(text: &[u16], first: usize, left: i32, edges: &[i32], po
             if !(k..w_end).any(|j| is_vowel_u16(text[first + j])) {
                 k = w_end;
             }
-            let x0 = left + if s_start == 0 { 0 } else { edges[s_start - 1] };
-            let x1 = left + edges[k - 1];
+            let mut x0 = left + if s_start == 0 { 0 } else { edges[s_start - 1] };
+            let mut x1 = left + edges[k - 1];
+            if s_start == w_start {
+                x0 -= pad_l;
+            }
+            if k == w_end {
+                x1 += pad_r;
+            }
             if x1 > x0 {
                 let start_ms = time_for_char(points, (first + s_start) as f32);
                 let end_ms = time_for_char(points, (first + k) as f32).max(start_ms + 130.0);
@@ -254,6 +281,21 @@ fn build_syllable_spans(text: &[u16], first: usize, left: i32, edges: &[i32], po
         }
     }
     out
+}
+
+/// 1D smoothing pass on horizontal lift profile so adjacent syllables never shear a glyph vertically.
+fn smooth_1d(vals: &mut [f32], radius: usize) {
+    if radius == 0 || vals.len() < 2 {
+        return;
+    }
+    let src = vals.to_vec();
+    let n = src.len();
+    for (i, dst) in vals.iter_mut().enumerate() {
+        let a = i.saturating_sub(radius);
+        let b = (i + radius + 1).min(n);
+        let sum: f32 = src[a..b].iter().sum();
+        *dst = sum / (b - a) as f32;
+    }
 }
 
 /// Smooth C1 syllable wave [0..1]: rises as the syllable is sung, glides smoothly back over `AT_LIFT_SETTLE_MS`.
@@ -1045,6 +1087,9 @@ impl Canvas {
                                     }
                                 }
                             }
+                            if !col_lift.is_empty() {
+                                smooth_1d(&mut col_lift, 2);
+                            }
                         }
                         for py in y_start..bottom {
                             for px in from..to {
@@ -1722,6 +1767,7 @@ fn paint_archive_region(
                             }
                         }
                     }
+                    smooth_1d(&mut lifts, (4.0 * st.scale).round().max(2.0) as usize);
                     (lifts, glows)
                 })
                 .collect();
@@ -1929,13 +1975,13 @@ mod tests {
         let falling = span_lift(470.0, 100.0, 300.0);
         assert!(rising > 0.4 && rising < 0.6 && (peak - 1.0).abs() < 1e-4 && falling > 0.0 && falling < peak);
         assert_eq!(span_lift(700.0, 100.0, 300.0), 0.0);
-        // "мама спить" -> "ма" [0..2), "ма" [2..4), "спить" [5..10).
+        // "мама спить" -> "ма" [0..2), "ма" [2..4), "спить" [5..10) with outer overhang pads.
         let u16s: Vec<u16> = "мама спить".encode_utf16().collect();
         let edges: Vec<i32> = (1..=10).map(|i| i * 10).collect();
         let syls = build_syllable_spans(&u16s, 0, 10, &edges, &[(0.0, 0.0), (1000.0, 10.0)]);
         assert_eq!(syls.len(), 3);
-        assert_eq!((syls[0].x0, syls[0].x1), (10, 30));
-        assert_eq!((syls[1].x0, syls[1].x1), (30, 50));
-        assert_eq!((syls[2].x0, syls[2].x1), (60, 110));
+        assert_eq!((syls[0].x0, syls[0].x1), (4, 30));
+        assert_eq!((syls[1].x0, syls[1].x1), (30, 55));
+        assert_eq!((syls[2].x0, syls[2].x1), (55, 116));
     }
 }
