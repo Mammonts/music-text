@@ -23,6 +23,8 @@ const WM_TEXT: u32 = WM_APP;
 const PLACE_TIMER: usize = 1;
 const FRAME_TIMER: usize = 2;
 static FONT: &[u8] = include_bytes!("../assets/FiraSansCondensed-Medium.ttf");
+static IBM_BOLD: &[u8] = include_bytes!("../assets/IBMPlexSans-Bold.ttf");
+static IBM_SEMIBOLD: &[u8] = include_bytes!("../assets/IBMPlexSans-SemiBold.ttf");
 const STYLE: u32 = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
 const ESC_HOTKEY: i32 = 1;
 const CROSS_SIZE: i32 = 72;
@@ -90,6 +92,7 @@ struct ArchiveEntry {
 }
 
 struct ArchiveData {
+    #[cfg_attr(not(test), allow(dead_code))]
     cover: String,
     solo_ms: u32,
     song_seq: u32,
@@ -312,7 +315,9 @@ fn main() {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
         let mut fonts = 0;
-        AddFontMemResourceEx(FONT.as_ptr().cast(), FONT.len() as u32, null(), &mut fonts);
+        for f in [FONT, IBM_BOLD, IBM_SEMIBOLD] {
+            AddFontMemResourceEx(f.as_ptr().cast(), f.len() as u32, null(), &mut fonts);
+        }
         let class = w!("MusicText");
         let instance = GetModuleHandleW(null());
         let wc = WNDCLASSW {
@@ -1196,7 +1201,7 @@ unsafe fn build_archive_taskbar(w: i32, h: i32, scale: f32, line: &Line, at: &Ar
         let measure_dc = CreateCompatibleDC(null_mut());
         for size in (MIN_FONT.min(line.size)..=line.size).rev() {
             let p_px = (size as f32 * scale) as i32;
-            let f_main = make_font(p_px, FW_BOLD as i32, w!("Segoe UI"));
+            let f_main = make_font(p_px, FW_BOLD as i32, w!("IBM Plex Sans"));
             let old = SelectObject(measure_dc, f_main);
             let (rh, prows) = layout_wrapped(measure_dc, &line.text, width);
             SelectObject(measure_dc, old);
@@ -1204,7 +1209,7 @@ unsafe fn build_archive_taskbar(w: i32, h: i32, scale: f32, line: &Line, at: &Ar
 
             let (th, trows, g) = if has_trans {
                 let t_px = ((p_px as f32 * AT_TRANS_SCALE).round() as i32).max((9.0 * scale) as i32);
-                let f_tr = make_font(t_px, FW_SEMIBOLD as i32, w!("Segoe UI Semibold"));
+                let f_tr = make_font(t_px, FW_SEMIBOLD as i32, w!("IBM Plex Sans SmBld"));
                 let old2 = SelectObject(measure_dc, f_tr);
                 let (trh, trs) = layout_wrapped(measure_dc, &line.translation, width);
                 SelectObject(measure_dc, old2);
@@ -1237,7 +1242,7 @@ unsafe fn build_archive_taskbar(w: i32, h: i32, scale: f32, line: &Line, at: &Ar
 
         let mut rows = Vec::new();
         let mask = render_mask_dib(w, h, |dc| {
-            let f = make_font(p_px, FW_BOLD as i32, w!("Segoe UI"));
+            let f = make_font(p_px, FW_BOLD as i32, w!("IBM Plex Sans"));
             let old = SelectObject(dc, f);
             for (idx, (first, edges)) in primary_rows.into_iter().enumerate() {
                 let rw = *edges.last().unwrap_or(&0);
@@ -1258,7 +1263,7 @@ unsafe fn build_archive_taskbar(w: i32, h: i32, scale: f32, line: &Line, at: &Ar
             let t_top0 = top0 + primary_h * rows.len() as i32 + gap;
             let t_px = ((p_px as f32 * AT_TRANS_SCALE).round() as i32).max((9.0 * scale) as i32);
             render_mask_dib(w, h, |dc| {
-                let f = make_font(t_px, FW_SEMIBOLD as i32, w!("Segoe UI Semibold"));
+                let f = make_font(t_px, FW_SEMIBOLD as i32, w!("IBM Plex Sans SmBld"));
                 let old = SelectObject(dc, f);
                 for (idx, (first, edges)) in trans_rows.into_iter().enumerate() {
                     let rw = *edges.last().unwrap_or(&0);
@@ -1354,14 +1359,14 @@ unsafe fn build_archive_fullscreen(
             let trans_sz = (font_sz * AT_TRANS_SCALE).max(12.0 * scale);
             let trans_gap = (font_sz * AT_TRANS_GAP).round() as i32;
 
-            let f_main = make_font(font_sz.round() as i32, FW_BOLD as i32, w!("Segoe UI"));
+            let f_main = make_font(font_sz.round() as i32, FW_BOLD as i32, w!("IBM Plex Sans"));
             let old = SelectObject(measure_dc, f_main);
             let (main_rh, main_rows) = layout_wrapped(measure_dc, &entry.text, content_w);
             SelectObject(measure_dc, old);
             DeleteObject(f_main);
 
             let (trans_rh, trans_rows) = if !entry.translation.is_empty() {
-                let f_tr = make_font(trans_sz.round() as i32, FW_SEMIBOLD as i32, w!("Segoe UI Semibold"));
+                let f_tr = make_font(trans_sz.round() as i32, FW_SEMIBOLD as i32, w!("IBM Plex Sans SmBld"));
                 let old2 = SelectObject(measure_dc, f_tr);
                 let res = layout_wrapped(measure_dc, &entry.translation, content_w);
                 SelectObject(measure_dc, old2);
@@ -1393,7 +1398,7 @@ unsafe fn build_archive_fullscreen(
             if dist == 0 {
                 let mut rows = Vec::new();
                 let mask = render_mask_dib(strip_w, sh, |dc| {
-                    let f = make_font(font_sz.round() as i32, FW_BOLD as i32, w!("Segoe UI"));
+                    let f = make_font(font_sz.round() as i32, FW_BOLD as i32, w!("IBM Plex Sans"));
                     let old = SelectObject(dc, f);
                     for (idx, (first, edges)) in main_rows.into_iter().enumerate() {
                         let top = pad + main_step * idx as i32;
@@ -1416,7 +1421,7 @@ unsafe fn build_archive_fullscreen(
                 let trans_mask = if !trans_rows.is_empty() {
                     let ty0 = pad + main_total_h + trans_gap;
                     render_mask_dib(strip_w, sh, |dc| {
-                        let f = make_font(trans_sz.round() as i32, FW_SEMIBOLD as i32, w!("Segoe UI Semibold"));
+                        let f = make_font(trans_sz.round() as i32, FW_SEMIBOLD as i32, w!("IBM Plex Sans SmBld"));
                         let old = SelectObject(dc, f);
                         for (idx, (first, edges)) in trans_rows.into_iter().enumerate() {
                             let top = ty0 + trans_step * idx as i32;
@@ -1446,7 +1451,7 @@ unsafe fn build_archive_fullscreen(
                 });
             } else {
                 let main_mask = render_mask_dib(strip_w, sh, |dc| {
-                    let f = make_font(font_sz.round() as i32, FW_BOLD as i32, w!("Segoe UI"));
+                    let f = make_font(font_sz.round() as i32, FW_BOLD as i32, w!("IBM Plex Sans"));
                     let old = SelectObject(dc, f);
                     for (idx, (first, edges)) in main_rows.into_iter().enumerate() {
                         let top = pad + main_step * idx as i32;
@@ -1459,7 +1464,7 @@ unsafe fn build_archive_fullscreen(
                 if !trans_rows.is_empty() {
                     let ty0 = pad + main_total_h + trans_gap;
                     let tr_mask = render_mask_dib(strip_w, sh, |dc| {
-                        let f = make_font(trans_sz.round() as i32, FW_SEMIBOLD as i32, w!("Segoe UI Semibold"));
+                        let f = make_font(trans_sz.round() as i32, FW_SEMIBOLD as i32, w!("IBM Plex Sans SmBld"));
                         let old = SelectObject(dc, f);
                         for (idx, (first, edges)) in trans_rows.into_iter().enumerate() {
                             let top = ty0 + trans_step * idx as i32;
