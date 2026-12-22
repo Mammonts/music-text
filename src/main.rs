@@ -174,11 +174,11 @@ struct TextRow {
     left: i32,
     top: i32,
     edges: Vec<i32>,
-    chars: Vec<CharSpan>,
+    spans: Vec<LiftSpan>,
 }
 
-/// Horizontal span and timing of a single character inside a `TextRow` (for ArchiveTune wave-lift).
-struct CharSpan {
+/// Horizontal span and timing of a single syllable inside a `TextRow` (for ArchiveTune wave-lift).
+struct LiftSpan {
     x0: i32,
     x1: i32,
     start_ms: f32,
@@ -195,26 +195,58 @@ fn time_for_char(points: &[(f32, f32)], ch: f32) -> f32 {
     if (c1 - c0).abs() < 1e-4 { t0 } else { t0 + (t1 - t0) * (ch - c0) / (c1 - c0) }
 }
 
-fn build_char_spans(text: &[u16], first: usize, left: i32, edges: &[i32], points: &[(f32, f32)]) -> Vec<CharSpan> {
-    let mut out = Vec::with_capacity(edges.len());
-    for i in 0..edges.len() {
-        if text.get(first + i) == Some(&(b' ' as u16)) {
-            continue;
+fn is_vowel_u16(u: u16) -> bool {
+    char::from_u32(u as u32).is_some_and(|c| {
+        matches!(
+            c.to_lowercase().next().unwrap_or(c),
+            'a' | 'e' | 'i' | 'o' | 'u' | 'y' | 'а' | 'е' | 'є' | 'и' | 'і' | 'ї' | 'о' | 'у' | 'ю' | 'я' | 'ы' | 'э' | 'ё'
+        )
+    })
+}
+
+/// Splits words into syllables (matching `plugin/index.js`) for ArchiveTune wave-lift.
+fn build_syllable_spans(text: &[u16], first: usize, left: i32, edges: &[i32], points: &[(f32, f32)]) -> Vec<LiftSpan> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < edges.len() {
+        while i < edges.len() && text.get(first + i) == Some(&(b' ' as u16)) {
+            i += 1;
         }
-        let x0 = left + if i == 0 { 0 } else { edges[i - 1] };
-        let x1 = left + edges[i];
-        if x1 <= x0 {
-            continue;
+        if i >= edges.len() {
+            break;
         }
-        let start_ms = time_for_char(points, (first + i) as f32);
-        let end_ms = time_for_char(points, (first + i + 1) as f32).max(start_ms + 110.0);
-        out.push(CharSpan { x0, x1, start_ms, end_ms });
+        let w_start = i;
+        while i < edges.len() && text.get(first + i) != Some(&(b' ' as u16)) {
+            i += 1;
+        }
+        let w_end = i;
+        let mut k = w_start;
+        while k < w_end {
+            let s_start = k;
+            while k < w_end && !is_vowel_u16(text[first + k]) {
+                k += 1;
+            }
+            while k < w_end && is_vowel_u16(text[first + k]) {
+                k += 1;
+            }
+            // Absorb trailing consonants when no vowel remains in this word.
+            if !(k..w_end).any(|j| is_vowel_u16(text[first + j])) {
+                k = w_end;
+            }
+            let x0 = left + if s_start == 0 { 0 } else { edges[s_start - 1] };
+            let x1 = left + edges[k - 1];
+            if x1 > x0 {
+                let start_ms = time_for_char(points, (first + s_start) as f32);
+                let end_ms = time_for_char(points, (first + k) as f32).max(start_ms + 130.0);
+                out.push(LiftSpan { x0, x1, start_ms, end_ms });
+            }
+        }
     }
     out
 }
 
-/// Smooth C1 character wave [0..1]: rises as the letter is sung, glides smoothly back over `AT_LIFT_SETTLE_MS`.
-fn char_lift(pos_ms: f32, start_ms: f32, end_ms: f32) -> f32 {
+/// Smooth C1 syllable wave [0..1]: rises as the syllable is sung, glides smoothly back over `AT_LIFT_SETTLE_MS`.
+fn span_lift(pos_ms: f32, start_ms: f32, end_ms: f32) -> f32 {
     if pos_ms <= start_ms || end_ms <= start_ms || pos_ms >= end_ms + AT_LIFT_SETTLE_MS {
         return 0.0;
     }
@@ -973,7 +1005,7 @@ impl Canvas {
                         let start = if a == 0 { 0 } else { edges[a - 1] };
                         let edges: Vec<i32> = edges[a..b].iter().map(|x| x - start).collect();
                         let left = (w - edges.last().unwrap_or(&0)) / 2;
-                        rows.push(TextRow { translation, first: a, left, top: row_height * rows.len() as i32, edges, chars: vec![] });
+                        rows.push(TextRow { translation, first: a, left, top: row_height * rows.len() as i32, edges, spans: vec![] });
                     }
                 }
                 let height = row_height * rows.len() as i32;
@@ -1106,8 +1138,8 @@ impl Canvas {
                         let mut col_glow = if *archive_taskbar && !glow_mask.is_empty() { vec![0.0f32; w as usize] } else { vec![] };
                         if !col_lift.is_empty() || !col_glow.is_empty() {
                             let feather = ((9.0 * *scale).round() as i32).max(6);
-                            for cs in &row.chars {
-                                let norm = char_lift(pos_ms, cs.start_ms, cs.end_ms);
+                            for cs in &row.spans {
+                                let norm = span_lift(pos_ms, cs.start_ms, cs.end_ms);
                                 if norm <= 0.005 {
                                     continue;
                                 }
@@ -1366,8 +1398,8 @@ unsafe fn build_archive_taskbar(w: i32, h: i32, scale: f32, line: &Line, at: &Ar
                 let left = (w - rw) / 2;
                 let top = top0 + primary_h * idx as i32;
                 TextOutW(dc, left, top, line.text[first..].as_ptr(), edges.len() as i32);
-                let chars = build_char_spans(&line.text, first, left, &edges, &line.points);
-                rows.push(TextRow { translation: false, first, left, top, edges, chars });
+                let spans = build_syllable_spans(&line.text, first, left, &edges, &line.points);
+                rows.push(TextRow { translation: false, first, left, top, edges, spans });
             }
             SelectObject(dc, old);
             DeleteObject(f);
@@ -1398,7 +1430,7 @@ unsafe fn build_archive_taskbar(w: i32, h: i32, scale: f32, line: &Line, at: &Ar
         let max_lift = (primary_h as f32 * 0.12).clamp(1.5, 3.0 * scale).min(top0.max(0) as f32);
         let settle_end_ms = rows
             .iter()
-            .flat_map(|r| r.chars.iter())
+            .flat_map(|r| r.spans.iter())
             .map(|c| c.end_ms + AT_LIFT_SETTLE_MS)
             .fold(0.0f32, f32::max);
 
@@ -1514,11 +1546,11 @@ unsafe fn build_archive_fullscreen(
                     for (idx, (first, edges)) in main_rows.into_iter().enumerate() {
                         let top = pad + main_step * idx as i32;
                         TextOutW(dc, text_x, top, entry.text[first..].as_ptr(), edges.len() as i32);
-                        let chars = build_char_spans(&entry.text, first, text_x, &edges, points);
-                        for cs in &chars {
+                        let spans = build_syllable_spans(&entry.text, first, text_x, &edges, points);
+                        for cs in &spans {
                             settle_end_ms = settle_end_ms.max(cs.end_ms + AT_LIFT_SETTLE_MS);
                         }
-                        rows.push(TextRow { translation: false, first, left: text_x, top, edges, chars });
+                        rows.push(TextRow { translation: false, first, left: text_x, top, edges, spans });
                     }
                     SelectObject(dc, old);
                     DeleteObject(f);
@@ -1711,8 +1743,8 @@ fn paint_archive_region(
                 .map(|r| {
                     let mut lifts = vec![0.0f32; x_limit as usize];
                     let mut glows = vec![0.0f32; x_limit as usize];
-                    for cs in &r.chars {
-                        let norm = char_lift(pos_ms, cs.start_ms, cs.end_ms);
+                    for cs in &r.spans {
+                        let norm = span_lift(pos_ms, cs.start_ms, cs.end_ms);
                         if norm <= 0.005 {
                             continue;
                         }
@@ -1893,7 +1925,7 @@ mod tests {
         let edges = [10, 20, 30, 40, 50];
         assert_eq!(wrap(&line.text, &edges, 50), [(0, 5)]);
         assert_eq!(wrap(&line.text, &edges, 25), [(0, 2), (3, 5)]);
-        let row = TextRow { translation: false, first: 3, left: 100, top: 0, edges: vec![10, 20], chars: vec![] };
+        let row = TextRow { translation: false, first: 3, left: 100, top: 0, edges: vec![10, 20], spans: vec![] };
         assert_eq!((row.fill_x(3.0), row.fill_x(4.5), row.fill_x(5.0)), (f32::MIN, 115.0, f32::MAX));
     }
 
@@ -1927,17 +1959,20 @@ mod tests {
         let grad = gradient_from_rgb([200, 30, 60]);
         assert!(grad[0][0] > grad[0][1] && grad[0][0] > grad[1][0] && grad[1][0] > grad[2][0]);
 
-        // Character lift rises smoothly to peak and settles back to 0.
-        assert_eq!(char_lift(0.0, 100.0, 300.0), 0.0);
-        let rising = char_lift(200.0, 100.0, 300.0);
-        let peak = char_lift(300.0, 100.0, 300.0);
-        let falling = char_lift(470.0, 100.0, 300.0);
+        // Syllable lift rises smoothly to peak and settles back to 0.
+        assert_eq!(span_lift(0.0, 100.0, 300.0), 0.0);
+        let rising = span_lift(200.0, 100.0, 300.0);
+        let peak = span_lift(300.0, 100.0, 300.0);
+        let falling = span_lift(470.0, 100.0, 300.0);
         assert!(rising > 0.4 && rising < 0.6 && (peak - 1.0).abs() < 1e-4 && falling > 0.0 && falling < peak);
-        assert_eq!(char_lift(700.0, 100.0, 300.0), 0.0);
-        let chars = build_char_spans(&"hi a".encode_utf16().collect::<Vec<_>>(), 0, 10, &[10, 20, 25, 35], &[(0.0, 0.0), (400.0, 4.0)]);
-        assert_eq!(chars.len(), 3);
-        assert_eq!((chars[0].x0, chars[0].x1), (10, 20));
-        assert_eq!((chars[1].x0, chars[1].x1), (20, 30));
-        assert_eq!((chars[2].x0, chars[2].x1), (35, 45));
+        assert_eq!(span_lift(700.0, 100.0, 300.0), 0.0);
+        // "мама спить" -> "ма" [0..2), "ма" [2..4), "спить" [5..10).
+        let u16s: Vec<u16> = "мама спить".encode_utf16().collect();
+        let edges: Vec<i32> = (1..=10).map(|i| i * 10).collect();
+        let syls = build_syllable_spans(&u16s, 0, 10, &edges, &[(0.0, 0.0), (1000.0, 10.0)]);
+        assert_eq!(syls.len(), 3);
+        assert_eq!((syls[0].x0, syls[0].x1), (10, 30));
+        assert_eq!((syls[1].x0, syls[1].x1), (30, 50));
+        assert_eq!((syls[2].x0, syls[2].x1), (60, 110));
     }
 }
