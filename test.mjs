@@ -167,6 +167,21 @@ const soloCols = written.at(-1).slice(0, -1).split("\t");
 assert.equal(soloCols[7].split("\x1e")[0].split("\x1f")[1], "1000", "intro solo duration until first line");
 assert.equal(soloCols[7].split("\x1e")[1], "0\x1f\x1f", "solo marker at rel=0");
 assert.equal(soloCols[7].split("\x1e")[2].split("\x1f")[1], "Line one", "upcoming line shown under dots");
+// An empty row starts the solo, and a seek inside the solo is sent again.
+const soloTrack = { ...track, id: "8", name: "Solo" };
+const soloState = () => {
+  const cols = written.at(-1).slice(0, -1).split("\t");
+  return { offset: +cols[3], ms: cols[7].split("\x1e")[0].split("\x1f")[1] };
+};
+play(4100, { track: soloTrack });
+await p.lyricsChanged({ track: soloTrack, loading: false, lyrics: { lines: [{ start: 1000, text: "one" }, { start: 4000, text: "" }, { start: 20000, text: "two" }] } });
+await sleep(500);
+assert.equal(soloState().ms, "16000", "solo lasts from the empty row to the next line");
+assert.ok(soloState().offset < 1000, "dots start empty");
+const rows = written.length; await sleep(500);
+assert.equal(written.length, rows, "no resends while the solo plays steadily");
+play(15000, { track: soloTrack }); await sleep(300);
+assert.ok(Math.abs(soloState().offset - 11000) < 500, "dots follow a seek");
 delete settings.style; await sleep(300);
 assert.equal(written.at(-1).slice(0, -1).split("\t").length, 7, "Simple mode has 7 columns");
 

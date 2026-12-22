@@ -233,7 +233,9 @@ function archivePayload(list, line, position, mode) {
     const nextIdx = real.findIndex((l) => l.start > position);
     const prev = nextIdx > 0 ? real[nextIdx - 1] : nextIdx < 0 ? real.at(-1) : null;
     const next = nextIdx >= 0 ? real[nextIdx] : null;
-    const soloStart = prev ? (prev.end ?? prev.start) : 0;
+    // An empty row after the last sung line marks where the solo starts.
+    const rest = prev && list[list.indexOf(prev) + 1];
+    const soloStart = prev ? (prev.end ?? (rest && rest !== next ? rest : prev).start) : 0;
     soloMs = next ? Math.max(1000, Math.round(next.start - soloStart)) : 0;
     offsetMs = soloMs ? Math.max(0, Math.round(position - soloStart)) : 0;
     slot = (nextIdx >= 0 ? nextIdx : real.length) * 2 - 1;
@@ -254,7 +256,7 @@ function archivePayload(list, line, position, mode) {
     }
   }
   const meta = ["at", soloMs, `${song.seq}:${slot}`].join("\x1f");
-  return { extra: [meta, ...ctx].join("\x1e"), offsetMs };
+  return { extra: [meta, ...ctx].join("\x1e"), offsetMs, soloMs };
 }
 
 async function show(list, index, position, active) {
