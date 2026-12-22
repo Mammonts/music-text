@@ -418,7 +418,7 @@ unsafe fn place_cross(hwnd: HWND, visible: bool) -> HWND {
                 if let Some(cross) = &mut s.cross {
                     // A visible background makes the whole square clickable.
                     cross.backdrop = 128;
-                    cross.paint(cross_hwnd, f32::MAX, 0.0, 0.0, true);
+                    cross.paint(cross_hwnd, f32::MAX, 0.0, 0.0);
                 }
                 RegisterHotKey(hwnd, ESC_HOTKEY, MOD_NOREPEAT, VK_ESCAPE as u32);
             }
@@ -435,7 +435,7 @@ unsafe fn frame(hwnd: HWND) {
             let elapsed_ms = line.started.elapsed().as_secs_f32() * 1000.0;
             let pos_ms = line.offset_ms + elapsed_ms;
             let (sung, karaoke_done) = line.sung(pos_ms);
-            let animating = canvas.paint(hwnd, sung, pos_ms, elapsed_ms, karaoke_done);
+            let animating = canvas.paint(hwnd, sung, pos_ms, elapsed_ms);
             karaoke_done && !animating && !line.is_archive_solo()
         });
         if done {
@@ -1033,7 +1033,7 @@ impl Canvas {
     }
 
     /// Paints the current frame. Returns true if an ongoing animation (scroll/dots) needs more frames.
-    unsafe fn paint(&mut self, hwnd: HWND, sung: f32, pos_ms: f32, elapsed_ms: f32, karaoke_done: bool) -> bool {
+    unsafe fn paint(&mut self, hwnd: HWND, sung: f32, pos_ms: f32, elapsed_ms: f32) -> bool {
         let (x, y, w, h, light) = self.place;
         let pixels = unsafe { std::slice::from_raw_parts_mut(self.bits, (w * h) as usize) };
         let mut dirty = RECT { left: w, top: h, right: 0, bottom: 0 };
@@ -1102,16 +1102,39 @@ impl Canvas {
                         let y_start = (row.top - lift_pad).max(0);
                         let bottom = (row.top + *row_height).min(h);
                         let text = row.left..row.left + row.edges.last().unwrap_or(&0);
-                        let glow_active = *archive_taskbar && !glow_mask.is_empty() && !karaoke_done && fill > row.left as f32;
                         let mut col_lift = if *archive_taskbar && *max_lift > 0.0 { vec![0.0f32; w as usize] } else { vec![] };
-                        if !col_lift.is_empty() {
+                        let mut col_glow = if *archive_taskbar && !glow_mask.is_empty() { vec![0.0f32; w as usize] } else { vec![] };
+                        if !col_lift.is_empty() || !col_glow.is_empty() {
+                            let feather = ((3.0 * *scale).round() as i32).max(2);
                             for cs in &row.chars {
-                                let l = char_lift(pos_ms, cs.start_ms, cs.end_ms) * *max_lift;
-                                if l > 0.01 {
+                                let norm = char_lift(pos_ms, cs.start_ms, cs.end_ms);
+                                if norm <= 0.005 {
+                                    continue;
+                                }
+                                if !col_lift.is_empty() {
+                                    let l = norm * *max_lift;
                                     let c0 = cs.x0.max(0) as usize;
                                     let c1 = cs.x1.min(w) as usize;
                                     for c in &mut col_lift[c0..c1] {
                                         *c = c.max(l);
+                                    }
+                                }
+                                if !col_glow.is_empty() {
+                                    let g0 = (cs.x0 - feather).max(0);
+                                    let g1 = (cs.x1 + feather).min(w);
+                                    for gx in g0..g1 {
+                                        let falloff = if gx < cs.x0 {
+                                            1.0 - (cs.x0 - gx) as f32 / feather as f32
+                                        } else if gx >= cs.x1 {
+                                            1.0 - (gx - cs.x1 + 1) as f32 / feather as f32
+                                        } else {
+                                            1.0
+                                        };
+                                        let g = norm * falloff.clamp(0.0, 1.0);
+                                        let slot = &mut col_glow[gx as usize];
+                                        if g > *slot {
+                                            *slot = g;
+                                        }
                                     }
                                 }
                             }
@@ -1127,14 +1150,14 @@ impl Canvas {
                                     mask[i] as f32
                                 };
                                 let mut a = (m * (unsung + (1.0 - unsung) * lit)) as u32;
-                                if glow_active {
+                                let gw = if col_glow.is_empty() { 0.0 } else { col_glow[px as usize] };
+                                if gw > 0.005 {
                                     let gm = if lift > 0.01 {
                                         sample_y(glow_mask, w as usize, y_start, bottom, px as usize, py as f32 + lift)
                                     } else {
                                         glow_mask[i] as f32
                                     };
-                                    let dist = ((px as f32 - (fill - edge * 0.5)).abs() / (edge * 2.5)).clamp(0.0, 1.0);
-                                    let ga = (gm * AT_GLOW_ALPHA * (1.0 - dist)) as u32;
+                                    let ga = (gm * AT_GLOW_ALPHA * gw) as u32;
                                     a = (a + ga).min(255);
                                 }
                                 if *archive_taskbar && !trans_mask.is_empty() {
@@ -1182,7 +1205,7 @@ impl Canvas {
                         let row_start = (py * w) as usize;
                         pixels[row_start..row_start + w as usize].fill(px_val);
                     }
-                    paint_archive_region(pixels, w, h, self.backdrop, st, scroll_y, sung, pos_ms, karaoke_done, 0, h);
+                    paint_archive_region(pixels, w, h, self.backdrop, st, scroll_y, sung, pos_ms, 0, h);
                     dirty = RECT { left: 0, top: 0, right: w, bottom: h };
                 } else if scrolling {
                     // Smooth vertical glide: repaint only the lyrics column strip.
@@ -1194,7 +1217,7 @@ impl Canvas {
                         let base = (py * w) as usize;
                         pixels[base + x0 as usize..base + x1 as usize].fill(px_val);
                     }
-                    paint_archive_region(pixels, w, h, self.backdrop, st, scroll_y, sung, pos_ms, karaoke_done, 0, h);
+                    paint_archive_region(pixels, w, h, self.backdrop, st, scroll_y, sung, pos_ms, 0, h);
                     dirty = RECT { left: x0, top: 0, right: x1, bottom: h };
                 } else if st.solo {
                     // Repaint only the small breathing dots bounding box.
@@ -1228,7 +1251,7 @@ impl Canvas {
                             let base = (py * w) as usize;
                             pixels[base + x0 as usize..base + x1 as usize].fill(px_val);
                         }
-                        paint_archive_region(pixels, w, h, self.backdrop, st, 0, sung, pos_ms, karaoke_done, y0, y1);
+                        paint_archive_region(pixels, w, h, self.backdrop, st, 0, sung, pos_ms, y0, y1);
                         dirty = RECT { left: x0, top: y0, right: x1, bottom: y1 };
                     }
                 }
@@ -1633,7 +1656,6 @@ fn paint_archive_region(
     scroll_y: i32,
     sung: f32,
     pos_ms: f32,
-    karaoke_done: bool,
     clip_y0: i32,
     clip_y1: i32,
 ) {
@@ -1678,26 +1700,46 @@ fn paint_archive_region(
                 }
             }
         } else {
-            // Active strip: crisp word-by-word liquid sweep + per-word lift & fall + localized glow + steady translation.
+            // Active strip: crisp word-by-word liquid sweep + per-char wave lift & wave-only glow + steady translation.
             let lift_pad = st.max_lift.ceil() as i32;
-            let row_lifts: Vec<Vec<f32>> = strip
+            let feather = (10.0 * st.scale).round().max(4.0) as i32;
+            let row_waves: Vec<(Vec<f32>, Vec<f32>)> = strip
                 .rows
                 .iter()
                 .map(|r| {
-                    let mut cols = vec![0.0f32; x_limit as usize];
+                    let mut lifts = vec![0.0f32; x_limit as usize];
+                    let mut glows = vec![0.0f32; x_limit as usize];
                     for cs in &r.chars {
-                        let l = char_lift(pos_ms, cs.start_ms, cs.end_ms) * st.max_lift;
-                        if l > 0.01 {
-                            let c0 = cs.x0.max(0) as usize;
-                            let c1 = cs.x1.min(x_limit) as usize;
-                            if c0 < c1 {
-                                for c in &mut cols[c0..c1] {
-                                    *c = c.max(l);
-                                }
+                        let norm = char_lift(pos_ms, cs.start_ms, cs.end_ms);
+                        if norm <= 0.005 {
+                            continue;
+                        }
+                        let l = norm * st.max_lift;
+                        let c0 = cs.x0.max(0) as usize;
+                        let c1 = cs.x1.min(x_limit) as usize;
+                        if c0 < c1 {
+                            for c in &mut lifts[c0..c1] {
+                                *c = c.max(l);
+                            }
+                        }
+                        let g0 = (cs.x0 - feather).max(0);
+                        let g1 = (cs.x1 + feather).min(x_limit);
+                        for gx in g0..g1 {
+                            let falloff = if gx < cs.x0 {
+                                1.0 - (cs.x0 - gx) as f32 / feather as f32
+                            } else if gx >= cs.x1 {
+                                1.0 - (gx - cs.x1 + 1) as f32 / feather as f32
+                            } else {
+                                1.0
+                            };
+                            let g = norm * falloff.clamp(0.0, 1.0);
+                            let slot = &mut glows[gx as usize];
+                            if g > *slot {
+                                *slot = g;
                             }
                         }
                     }
-                    cols
+                    (lifts, glows)
                 })
                 .collect();
 
@@ -1732,7 +1774,7 @@ fn paint_archive_region(
                     let tm = if strip.trans_mask.is_empty() { 0 } else { strip.trans_mask[idx] };
                     let mut a = 0.0f32;
                     if let Some((ri, r, fill)) = row_match {
-                        let lift = row_lifts[ri][sx];
+                        let lift = row_waves[ri].0[sx];
                         let m = if lift > 0.01 {
                             sample_y(&strip.mask, sw as usize, r.top, (r.top + strip.row_height).min(strip.h), sx, sy as f32 + lift)
                         } else if sy >= r.top {
@@ -1745,17 +1787,17 @@ fn paint_archive_region(
                             a = m * (AT_UNSUNG + (1.0 - AT_UNSUNG) * lit);
                         }
                     }
-                    if let Some((ri, r, fill)) = glow_match {
-                        if !karaoke_done && fill > r.left as f32 && fill < f32::MAX / 2.0 {
-                            let lift = row_lifts[ri][sx];
+                    if let Some((ri, _, _)) = glow_match {
+                        let gw = row_waves[ri].1[sx];
+                        if gw > 0.005 {
+                            let lift = row_waves[ri].0[sx];
                             let gm = if lift > 0.01 {
                                 sample_y(&strip.glow_mask, sw as usize, 0, strip.h, sx, sy as f32 + lift)
                             } else {
                                 strip.glow_mask[idx] as f32
                             };
                             if gm > 0.0 {
-                                let dist = ((sx as f32 - (fill - edge * 0.6)).abs() / (edge * 3.0)).clamp(0.0, 1.0);
-                                a = (a + gm * AT_GLOW_ALPHA * (1.0 - dist)).min(255.0);
+                                a = (a + gm * AT_GLOW_ALPHA * gw).min(255.0);
                             }
                         }
                     }
