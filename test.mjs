@@ -146,5 +146,29 @@ play(1100, { track: badYaml });
 await p.lyricsChanged({ track: badYaml, loading: false, lyrics: null }); await sleep(500);
 assert.equal(last()[3], "fallback");
 
+// ArchiveTune style: sends context lines, cover dir, solo timing, and switches back cleanly to Simple.
+const localTrack = { ...track, id: "D:\\80_Media\\84_Music\\Album\\01. Song.mp3" };
+results = () => [{ duration: 224, syncedLyrics: "[00:01.00]Line one\n[00:03.00]Line two\n[00:05.00]Line three" }];
+settings.style = "archivetune"; settings.place = "screen"; settings.translate = "true";
+play(3200, { track: localTrack });
+await p.lyricsChanged({ track: localTrack, loading: false, lyrics: null }); await sleep(700);
+const atCols = written.at(-1).slice(0, -1).split("\t");
+assert.equal(atCols.length, 8);
+const [atMeta, ...atCtx] = atCols[7].split("\x1e");
+assert.ok(atMeta.startsWith("at\x1fD:\\80_Media\\84_Music\\Album\x1f0\x1f"));
+assert.deepEqual(atCtx.map((r) => r.split("\x1f").slice(0, 2)), [
+  ["-1", "Line one"],
+  ["0", "Line two"],
+  ["1", "Line three"],
+]);
+assert.equal(atCtx[1].split("\x1f")[2], "uk:Line two");
+play(200, { track: localTrack }); await sleep(300);
+const soloCols = written.at(-1).slice(0, -1).split("\t");
+assert.equal(soloCols[7].split("\x1e")[0].split("\x1f")[2], "1000", "intro solo duration until first line");
+assert.equal(soloCols[7].split("\x1e")[1], "0\x1f\x1f", "solo marker at rel=0");
+assert.equal(soloCols[7].split("\x1e")[2].split("\x1f")[1], "Line one", "upcoming line shown under dots");
+delete settings.style; await sleep(300);
+assert.equal(written.at(-1).slice(0, -1).split("\t").length, 7, "Simple mode has 7 columns");
+
 console.log("ok");
 process.exit(0);

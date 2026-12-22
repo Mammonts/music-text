@@ -9,7 +9,8 @@ const DEFAULT_SIZE = "17";
 const SCREEN_SIZE = "150";
 const NO_WORDS = "♪";
 
-let song = { key: null, lines: [], cache: {} };
+let song = { key: null, lines: [], cache: {}, seq: 0 };
+let songSeq = 0;
 let shown = null;
 let renderer = null;
 let place = "";
@@ -17,6 +18,16 @@ let place = "";
 let flipped = false;
 
 const keyOf = (track) => (track ? `${track.source}:${track.id}` : null);
+const safe = (s) => String(s ?? "").replace(/[\t\r\n\x1e\x1f]+/g, " ").trim();
+const coverOf = (track) => {
+  if (!track) return "";
+  if (typeof track.cover === "string" && !/^https?:\/\//i.test(track.cover)) return safe(track.cover);
+  if (track.source === "local" && typeof track.id === "string") {
+    const slash = Math.max(track.id.lastIndexOf("\\"), track.id.lastIndexOf("/"));
+    return slash > 0 ? safe(track.id.slice(0, slash)) : "";
+  }
+  return "";
+};
 
 export function parseLrc(lrc) {
   const out = [];
@@ -141,7 +152,7 @@ export async function lyricsChanged({ track, loading, lyrics }) {
   if (loading) return;
   // Untimed lyrics have only zero starts.
   const own = lyrics?.lines ?? [];
-  const mine = { key: keyOf(track), lines: own.some((l) => l.start > 0) ? own : [], cache: {} };
+  const mine = { key: keyOf(track), lines: own.some((l) => l.start > 0) ? own : [], cache: {}, seq: ++songSeq };
   song = mine;
   if (!track) return;
   try {
@@ -204,11 +215,65 @@ async function send(row) {
   await renderer.write(row + "\n");
 }
 
-async function show(line, next, position, active) {
+function pairOf(entry, mode) {
+  const orig = clean(entry?.text ?? "");
+  const tr = (orig && mode && song.cache.uk?.[orig]) || "";
+  if (mode === "only" && tr) return [tr, ""];
+  return [orig, tr];
+}
+
+function archivePayload(list, line, position, track, mode) {
+  const real = list.filter((l) => clean(l.text));
+  const cover = coverOf(track);
+  let soloMs = 0;
+  let offsetMs = line ? Math.round(position - line.start) : 0;
+  let slot = 0;
+  const ctx = [];
+  if (line) {
+    const cur = real.indexOf(line);
+    slot = cur >= 0 ? cur * 2 : 0;
+    for (let rel = -2; rel <= 4; rel++) {
+      const item = cur >= 0 ? real[cur + rel] : null;
+      if (!item) continue;
+      const [t, u] = pairOf(item, mode);
+      ctx.push([rel, safe(t), safe(u)].join("\x1f"));
+    }
+  } else {
+    const nextIdx = real.findIndex((l) => l.start > position);
+    const prev = nextIdx > 0 ? real[nextIdx - 1] : nextIdx < 0 ? real.at(-1) : null;
+    const next = nextIdx >= 0 ? real[nextIdx] : null;
+    const soloStart = prev ? (prev.end ?? prev.start) : 0;
+    soloMs = next ? Math.max(1000, Math.round(next.start - soloStart)) : 0;
+    offsetMs = soloMs ? Math.max(0, Math.round(position - soloStart)) : 0;
+    slot = (nextIdx >= 0 ? nextIdx : real.length) * 2 - 1;
+    for (let rel = -2; rel <= -1; rel++) {
+      const idx = (nextIdx >= 0 ? nextIdx : real.length) + rel;
+      if (idx < 0 || idx >= real.length) continue;
+      const [t, u] = pairOf(real[idx], mode);
+      ctx.push([rel, safe(t), safe(u)].join("\x1f"));
+    }
+    ctx.push("0\x1f\x1f");
+    if (nextIdx >= 0) {
+      for (let rel = 1; rel <= 4; rel++) {
+        const item = real[nextIdx + rel - 1];
+        if (!item) break;
+        const [t, u] = pairOf(item, mode);
+        ctx.push([rel, safe(t), safe(u)].join("\x1f"));
+      }
+    }
+  }
+  const meta = ["at", cover, soloMs, `${song.seq}:${slot}`].join("\x1f");
+  return { extra: [meta, ...ctx].join("\x1e"), offsetMs };
+}
+
+async function show(list, index, position, active, track) {
+  let line = list[index];
+  const next = list[index + 1];
   if (place !== host.setting("place")) {
     place = host.setting("place");
     flipped = false;
   }
+  const style = host.setting("style") === "archivetune" ? "archivetune" : "";
   const screen = (place === "screen") !== flipped ? "1" : "0";
   const size = screen === "1" ? SCREEN_SIZE : host.setting("size") || DEFAULT_SIZE;
   let text = clean(line?.text ?? "");
@@ -227,8 +292,9 @@ async function show(line, next, position, active) {
     text = under;
     under = "";
   }
-  const origin = line ? Date.now() - position : 0;
-  const key = [size, width, screen, text, under].join("\t");
+  const at = style && active ? archivePayload(list, line, position, track, mode) : null;
+  const origin = line || at?.soloMs ? Date.now() - position : 0;
+  const key = [size, width, screen, text, under, at ? at.extra : ""].join("\t");
   // Resend after a seek inside the line.
   if (shown && shown.key === key && shown.line === line && Math.abs(shown.origin - origin) < MAX_DRIFT_MS) return;
   if (!text) {
@@ -236,8 +302,11 @@ async function show(line, next, position, active) {
     shown = null;
     return;
   }
-  const points = line ? timeline(line, next?.start).map(([ms, index]) => `${ms},${+(index * scale).toFixed(2)}`).join(" ") : "";
-  await send([size, width, screen, line ? Math.round(position - line.start) : 0, points, text, under].join("\t"));
+  const points = line ? timeline(line, next?.start).map(([ms, idx]) => `${ms},${+(idx * scale).toFixed(2)}`).join(" ") : "";
+  const offset = at ? at.offsetMs : line ? Math.round(position - line.start) : 0;
+  const cols = [size, width, screen, offset, points, text, under];
+  if (at) cols.push(at.extra);
+  await send(cols.join("\t"));
   shown = { key, line, origin };
 }
 
@@ -258,7 +327,7 @@ async function tick() {
       });
     }
     const index = list.findLastIndex((l) => l.start <= position);
-    await show(list[index], list[index + 1], position, playing && !!track);
+    await show(list, index, position, playing && !!track, track);
     // Wake exactly at the next line.
     if (playing && list[index + 1]) wait = Math.max(10, Math.min(wait, list[index + 1].start - position));
   } catch (e) {
