@@ -19,15 +19,6 @@ let flipped = false;
 
 const keyOf = (track) => (track ? `${track.source}:${track.id}` : null);
 const safe = (s) => String(s ?? "").replace(/[\t\r\n\x1e\x1f]+/g, " ").trim();
-const coverOf = (track) => {
-  if (!track) return "";
-  if (typeof track.cover === "string" && !/^https?:\/\//i.test(track.cover)) return safe(track.cover);
-  if (track.source === "local" && typeof track.id === "string") {
-    const slash = Math.max(track.id.lastIndexOf("\\"), track.id.lastIndexOf("/"));
-    return slash > 0 ? safe(track.id.slice(0, slash)) : "";
-  }
-  return "";
-};
 
 export function parseLrc(lrc) {
   const out = [];
@@ -222,9 +213,8 @@ function pairOf(entry, mode) {
   return [orig, tr];
 }
 
-function archivePayload(list, line, position, track, mode) {
+function archivePayload(list, line, position, mode) {
   const real = list.filter((l) => clean(l.text));
-  const cover = coverOf(track);
   let soloMs = 0;
   let offsetMs = line ? Math.round(position - line.start) : 0;
   let slot = 0;
@@ -263,11 +253,11 @@ function archivePayload(list, line, position, track, mode) {
       }
     }
   }
-  const meta = ["at", cover, soloMs, `${song.seq}:${slot}`].join("\x1f");
+  const meta = ["at", soloMs, `${song.seq}:${slot}`].join("\x1f");
   return { extra: [meta, ...ctx].join("\x1e"), offsetMs };
 }
 
-async function show(list, index, position, active, track) {
+async function show(list, index, position, active) {
   let line = list[index];
   const next = list[index + 1];
   if (place !== host.setting("place")) {
@@ -293,7 +283,7 @@ async function show(list, index, position, active, track) {
     text = under;
     under = "";
   }
-  const at = style && active ? archivePayload(list, line, position, track, mode) : null;
+  const at = style && active ? archivePayload(list, line, position, mode) : null;
   const origin = line || at?.soloMs ? Date.now() - position : 0;
   const key = [size, width, screen, text, under, at ? at.extra : ""].join("\t");
   // Resend after a seek inside the line.
@@ -328,7 +318,7 @@ async function tick() {
       });
     }
     const index = list.findLastIndex((l) => l.start <= position);
-    await show(list, index, position, playing && !!track, track);
+    await show(list, index, position, playing && !!track);
     // Wake exactly at the next line.
     if (playing && list[index + 1]) wait = Math.max(10, Math.min(wait, list[index + 1].start - position));
   } catch (e) {

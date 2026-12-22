@@ -42,7 +42,6 @@ const AT_TRANS_ALPHA: f32 = 0.60;
 const AT_TRANS_GAP: f32 = 0.20;
 const AT_GLOW_ALPHA: f32 = 0.45;
 const AT_SHADOW_ALPHA: f32 = 0.38;
-const AT_BACKDROP: u32 = 0;
 const AT_SCROLL_MS: f32 = 680.0;
 const AT_STAGGER_MS: f32 = 24.0;
 const AT_ALPHA_IN_MS: f32 = 380.0;
@@ -81,8 +80,8 @@ struct State {
     /// The close button of the full screen, a window of its own because the text lets clicks through.
     cross: Option<Canvas>,
     cross_hwnd: HWND,
-    /// Last ArchiveTune fullscreen slot: (song_seq, slot, active_entry_step_height).
-    last_slot: Option<(u32, i32, i32)>,
+    /// Last ArchiveTune fullscreen slot: (song_seq, slot).
+    last_slot: Option<(u32, i32)>,
 }
 
 struct ArchiveEntry {
@@ -92,8 +91,6 @@ struct ArchiveEntry {
 }
 
 struct ArchiveData {
-    #[cfg_attr(not(test), allow(dead_code))]
-    cover: String,
     solo_ms: u32,
     song_seq: u32,
     slot: i32,
@@ -160,7 +157,6 @@ fn parse_archive(raw: &str) -> Option<ArchiveData> {
     if meta.next()? != "at" {
         return None;
     }
-    let cover = meta.next().unwrap_or("").to_string();
     let solo_ms = meta.next().unwrap_or("0").parse().unwrap_or(0);
     let (song_seq, slot) = meta
         .next()
@@ -175,7 +171,7 @@ fn parse_archive(raw: &str) -> Option<ArchiveData> {
         let translation = f.next().unwrap_or("").encode_utf16().collect();
         entries.push(ArchiveEntry { rel, text, translation });
     }
-    Some(ArchiveData { cover, solo_ms, song_seq, slot, entries })
+    Some(ArchiveData { solo_ms, song_seq, slot, entries })
 }
 
 /// One wrapped row: the first character, its place and the right edge of each character.
@@ -314,6 +310,57 @@ fn span_lift(pos_ms: f32, start_ms: f32, end_ms: f32) -> f32 {
     }
 }
 
+/// Computes per-column syllable lift (px) and cosine-feathered glow weight [0..1] for one row.
+fn row_wave(
+    spans: &[LiftSpan],
+    width: usize,
+    pos_ms: f32,
+    max_lift: f32,
+    feather: i32,
+    smooth_r: usize,
+) -> (Vec<f32>, Vec<f32>) {
+    let mut lifts = vec![0.0f32; width];
+    let mut glows = vec![0.0f32; width];
+    let limit = width as i32;
+    for cs in spans {
+        let norm = span_lift(pos_ms, cs.start_ms, cs.end_ms);
+        if norm <= 0.005 {
+            continue;
+        }
+        if max_lift > 0.0 {
+            let l = norm * max_lift;
+            let c0 = cs.x0.max(0) as usize;
+            let c1 = cs.x1.min(limit) as usize;
+            if c0 < c1 {
+                for c in &mut lifts[c0..c1] {
+                    *c = c.max(l);
+                }
+            }
+        }
+        let g0 = (cs.x0 - feather).max(0);
+        let g1 = (cs.x1 + feather).min(limit);
+        for gx in g0..g1 {
+            let t = if gx < cs.x0 {
+                (cs.x0 - gx) as f32 / feather as f32
+            } else if gx >= cs.x1 {
+                (gx - cs.x1 + 1) as f32 / feather as f32
+            } else {
+                0.0
+            };
+            let c = (t.clamp(0.0, 1.0) * std::f32::consts::FRAC_PI_2).cos();
+            let g = norm * c * c;
+            let slot = &mut glows[gx as usize];
+            if g > *slot {
+                *slot = g;
+            }
+        }
+    }
+    if max_lift > 0.0 {
+        smooth_1d(&mut lifts, smooth_r);
+    }
+    (lifts, glows)
+}
+
 fn sample_y(mask: &[u8], w: usize, min_y: i32, max_y: i32, x: usize, y: f32) -> f32 {
     let y0 = y.floor() as i32;
     let y1 = y0 + 1;
@@ -439,25 +486,18 @@ unsafe fn place(hwnd: HWND) {
             };
             let place = (r.left + (free - width) / 2, r.top, width, r.bottom - r.top, !line.screen && light_theme());
             if s.canvas.as_ref().is_none_or(|c| c.place != place) {
-                let (scroll_from, scroll_dir) = match (&line.archive, line.screen, s.last_slot) {
-                    (Some(at), true, Some((seq, prev_slot, step_h))) if seq == at.song_seq => {
+                let scroll_dir = match (&line.archive, line.screen, s.last_slot) {
+                    (Some(at), true, Some((seq, prev_slot))) if seq == at.song_seq => {
                         let delta = at.slot - prev_slot;
-                        if (1..=2).contains(&delta) {
-                            (step_h as f32, 1)
-                        } else if (-2..=-1).contains(&delta) {
-                            (-(step_h as f32), -1)
-                        } else {
-                            (0.0, 0)
-                        }
+                        if (1..=2).contains(&delta) { 1 } else if (-2..=-1).contains(&delta) { -1 } else { 0 }
                     }
-                    _ => (0.0, 0),
+                    _ => 0,
                 };
-                s.canvas = Canvas::new(line, place, scale, scroll_from, scroll_dir);
-                if let (Some(at), true, Some(c)) = (&line.archive, line.screen, &s.canvas) {
-                    s.last_slot = Some((at.song_seq, at.slot, c.active_step_h()));
-                } else if line.archive.is_none() || !line.screen {
-                    s.last_slot = None;
-                }
+                s.canvas = Canvas::new(line, place, scale, scroll_dir);
+                s.last_slot = match (&line.archive, line.screen, &s.canvas) {
+                    (Some(at), true, Some(_)) => Some((at.song_seq, at.slot)),
+                    _ => None,
+                };
                 // Full screen text must not block the programs under it.
                 let through = if line.screen { WS_EX_TRANSPARENT } else { 0 };
                 SetWindowLongW(hwnd, GWL_EXSTYLE, (STYLE | through) as i32);
@@ -490,7 +530,7 @@ unsafe fn place_cross(hwnd: HWND, visible: bool) -> HWND {
                 let (screen, scale) = primary_screen();
                 let side = (CROSS_SIZE as f32 * scale) as i32;
                 let line = Line::parse("56\t0\t0\t0\t\t×\t");
-                s.cross = line.and_then(|l| Canvas::new(&l, (screen.right - side, 0, side, side, false), scale, 0.0, 0));
+                s.cross = line.and_then(|l| Canvas::new(&l, (screen.right - side, 0, side, side, false), scale, 0));
                 if let Some(cross) = &mut s.cross {
                     // A visible background makes the whole square clickable.
                     cross.backdrop = 128;
@@ -669,20 +709,6 @@ fn edge_fade(y: i32, h: i32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-fn composite_px(br: u8, bg: u8, bb: u8, ba: u32, ta: u32, light: bool) -> u32 {
-    let ta = ta.min(255);
-    let inv = 255 - ta;
-    let pr = (br as u32 * ba) / 255;
-    let pg = (bg as u32 * ba) / 255;
-    let pb = (bb as u32 * ba) / 255;
-    let a = ta + (ba * inv) / 255;
-    let (tr, tg, tb) = if light { (0, 0, 0) } else { (ta, ta, ta) };
-    let r = (tr + (pr * inv) / 255).min(a);
-    let g = (tg + (pg * inv) / 255).min(a);
-    let b = (tb + (pb * inv) / 255).min(a);
-    (a << 24) | (r << 16) | (g << 8) | b
-}
-
 /// Renders one block of wrapped text into a fresh 8-bit grayscale mask of size `w x h`.
 unsafe fn render_mask_dib(w: i32, h: i32, draw: impl FnOnce(HDC)) -> Vec<u8> {
     unsafe {
@@ -756,6 +782,58 @@ unsafe fn layout_wrapped(dc: HDC, text: &[u16], max_w: i32) -> (i32, Vec<(usize,
     }
 }
 
+/// Measures wrapped lines using the given font and display tracking.
+unsafe fn measure_font_rows(
+    dc: HDC,
+    text: &[u16],
+    max_w: i32,
+    px_h: i32,
+    weight: i32,
+    face: *const u16,
+) -> (i32, Vec<(usize, Vec<i32>)>) {
+    unsafe {
+        if text.is_empty() {
+            return (0, vec![]);
+        }
+        let font = make_font(px_h, weight, face);
+        let old = SelectObject(dc, font);
+        SetTextCharacterExtra(dc, tracking_px(px_h as f32));
+        let res = layout_wrapped(dc, text, max_w);
+        SelectObject(dc, old);
+        DeleteObject(font);
+        res
+    }
+}
+
+/// Renders pre-wrapped rows into a fresh 8-bit mask with the given font and tracking.
+unsafe fn draw_rows_mask(
+    w: i32,
+    h: i32,
+    text: &[u16],
+    rows: &[(usize, Vec<i32>)],
+    px_h: i32,
+    weight: i32,
+    face: *const u16,
+    top0: i32,
+    step: i32,
+    left_of: impl Fn(&[i32]) -> i32,
+) -> Vec<u8> {
+    unsafe {
+        render_mask_dib(w, h, |dc| {
+            let font = make_font(px_h, weight, face);
+            let old = SelectObject(dc, font);
+            SetTextCharacterExtra(dc, tracking_px(px_h as f32));
+            for (idx, (first, edges)) in rows.iter().enumerate() {
+                let left = left_of(edges);
+                let top = top0 + step * idx as i32;
+                TextOutW(dc, left, top, text[*first..].as_ptr(), edges.len() as i32);
+            }
+            SelectObject(dc, old);
+            DeleteObject(font);
+        })
+    }
+}
+
 // ── ArchiveTune fullscreen & taskbar state ──
 
 struct ArchiveStrip {
@@ -798,7 +876,6 @@ struct ArchiveState {
     scroll_started: Instant,
     scroll_end_ms: f32,
     scroll_settled: bool,
-    entry_gap: i32,
     max_lift: f32,
     settle_end_ms: f32,
     scale: f32,
@@ -842,7 +919,6 @@ impl Canvas {
         line: &Line,
         place: (i32, i32, i32, i32, bool),
         scale: f32,
-        scroll_from: f32,
         scroll_dir: i32,
     ) -> Option<Canvas> {
         unsafe {
@@ -871,14 +947,14 @@ impl Canvas {
             SetBkMode(dc, TRANSPARENT as i32);
 
             if let (Some(at), true) = (&line.archive, line.screen) {
-                let state = build_archive_fullscreen(w, h, scale, at, &line.points, scroll_from, scroll_dir);
+                let state = build_archive_fullscreen(w, h, scale, at, &line.points, scroll_dir);
                 return Some(Canvas {
                     place,
                     dc,
                     bitmap,
                     old_bitmap,
                     bits: bits.cast(),
-                    backdrop: AT_BACKDROP,
+                    backdrop: 0,
                     painted: None,
                     mode: Mode::Archive(state),
                 });
@@ -970,16 +1046,6 @@ impl Canvas {
         }
     }
 
-    fn active_step_h(&self) -> i32 {
-        match &self.mode {
-            Mode::Archive(st) => {
-                let h = st.strips.iter().find(|s| s.rel == 0).map(|s| s.content_h).unwrap_or(st.entry_gap);
-                h + st.entry_gap
-            }
-            _ => 0,
-        }
-    }
-
     /// Paints the current frame. Returns true if an ongoing animation (scroll/dots) needs more frames.
     unsafe fn paint(&mut self, hwnd: HWND, sung: f32, pos_ms: f32) -> bool {
         let (x, y, w, h, light) = self.place;
@@ -1013,7 +1079,7 @@ impl Canvas {
                     let gap = r * 3.4;
                     let cx0 = w as f32 / 2.0 - gap;
                     let cy = h as f32 / 2.0;
-                    draw_dots(pixels, w, h, cx0, cy, r, gap, pos_ms, *solo_ms, None, 0, light);
+                    draw_dots(pixels, w, h, cx0, cy, r, gap, pos_ms, *solo_ms, light);
                     dirty = RECT { left: 0, top: 0, right: w, bottom: h };
                     animating = true;
                 } else {
@@ -1025,7 +1091,7 @@ impl Canvas {
                             for i in 0..(w * h) as usize {
                                 let ta = (trans_mask[i] as f32 * AT_TRANS_ALPHA) as u32;
                                 if ta > 0 {
-                                    pixels[i] = composite_px(0, 0, 0, self.backdrop, ta, light);
+                                    pixels[i] = (ta << 24) | if light { 0 } else { ta * 0x01_0101 };
                                 }
                             }
                         }
@@ -1050,47 +1116,11 @@ impl Canvas {
                         let y_start = (row.top - lift_pad).max(0);
                         let bottom = (row.top + *row_height).min(h);
                         let text = row.left..row.left + row.edges.last().unwrap_or(&0);
-                        let mut col_lift = if *archive_taskbar && *max_lift > 0.0 { vec![0.0f32; w as usize] } else { vec![] };
-                        let mut col_glow = if *archive_taskbar && !glow_mask.is_empty() { vec![0.0f32; w as usize] } else { vec![] };
-                        if !col_lift.is_empty() || !col_glow.is_empty() {
-                            let feather = ((9.0 * *scale).round() as i32).max(6);
-                            for cs in &row.spans {
-                                let norm = span_lift(pos_ms, cs.start_ms, cs.end_ms);
-                                if norm <= 0.005 {
-                                    continue;
-                                }
-                                if !col_lift.is_empty() {
-                                    let l = norm * *max_lift;
-                                    let c0 = cs.x0.max(0) as usize;
-                                    let c1 = cs.x1.min(w) as usize;
-                                    for c in &mut col_lift[c0..c1] {
-                                        *c = c.max(l);
-                                    }
-                                }
-                                if !col_glow.is_empty() {
-                                    let g0 = (cs.x0 - feather).max(0);
-                                    let g1 = (cs.x1 + feather).min(w);
-                                    for gx in g0..g1 {
-                                        let t = if gx < cs.x0 {
-                                            (cs.x0 - gx) as f32 / feather as f32
-                                        } else if gx >= cs.x1 {
-                                            (gx - cs.x1 + 1) as f32 / feather as f32
-                                        } else {
-                                            0.0
-                                        };
-                                        let c = (t.clamp(0.0, 1.0) * std::f32::consts::FRAC_PI_2).cos();
-                                        let g = norm * c * c;
-                                        let slot = &mut col_glow[gx as usize];
-                                        if g > *slot {
-                                            *slot = g;
-                                        }
-                                    }
-                                }
-                            }
-                            if !col_lift.is_empty() {
-                                smooth_1d(&mut col_lift, 2);
-                            }
-                        }
+                        let (col_lift, col_glow) = if *archive_taskbar {
+                            row_wave(&row.spans, w as usize, pos_ms, *max_lift, ((9.0 * *scale).round() as i32).max(6), 2)
+                        } else {
+                            (vec![], vec![])
+                        };
                         for py in y_start..bottom {
                             for px in from..to {
                                 let i = (py * w + px) as usize;
@@ -1167,11 +1197,7 @@ impl Canvas {
                         let base = (py * w) as usize;
                         pixels[base + x0 as usize..base + x1 as usize].fill(0);
                     }
-                    draw_dots(
-                        pixels, w, h,
-                        st.dots_x as f32, st.dots_y as f32, st.dot_r, st.dot_gap,
-                        pos_ms, st.solo_ms, None, 0, false,
-                    );
+                    draw_dots(pixels, w, h, st.dots_x as f32, st.dots_y as f32, st.dot_r, st.dot_gap, pos_ms, st.solo_ms, false);
                     dirty = RECT { left: x0, top: y0, right: x1, bottom: y1 };
                     animating = true;
                 } else if old != Some(sung) || lifting {
@@ -1250,25 +1276,10 @@ unsafe fn build_archive_taskbar(w: i32, h: i32, scale: f32, line: &Line, at: &Ar
         let measure_dc = CreateCompatibleDC(null_mut());
         for size in (MIN_FONT.min(line.size)..=line.size).rev() {
             let p_px = (size as f32 * scale) as i32;
-            let f_main = make_font(p_px, FW_BOLD as i32, w!("IBM Plex Sans"));
-            let old = SelectObject(measure_dc, f_main);
-            SetTextCharacterExtra(measure_dc, tracking_px(p_px as f32));
-            let (rh, prows) = layout_wrapped(measure_dc, &line.text, width);
-            SelectObject(measure_dc, old);
-            DeleteObject(f_main);
-
-            let (th, trows, g) = if has_trans {
-                let t_px = ((p_px as f32 * AT_TRANS_SCALE).round() as i32).max((9.0 * scale) as i32);
-                let f_tr = make_font(t_px, FW_SEMIBOLD as i32, w!("IBM Plex Sans SmBld"));
-                let old2 = SelectObject(measure_dc, f_tr);
-                SetTextCharacterExtra(measure_dc, tracking_px(t_px as f32));
-                let (trh, trs) = layout_wrapped(measure_dc, &line.translation, width);
-                SelectObject(measure_dc, old2);
-                DeleteObject(f_tr);
-                (trh, trs, (p_px as f32 * 0.08).round() as i32)
-            } else {
-                (0, vec![], 0)
-            };
+            let (rh, prows) = measure_font_rows(measure_dc, &line.text, width, p_px, FW_BOLD as i32, w!("IBM Plex Sans"));
+            let t_px = ((p_px as f32 * AT_TRANS_SCALE).round() as i32).max((9.0 * scale) as i32);
+            let (th, trows) = measure_font_rows(measure_dc, &line.translation, width, t_px, FW_SEMIBOLD as i32, w!("IBM Plex Sans SmBld"));
+            let g = if has_trans { (p_px as f32 * 0.08).round() as i32 } else { 0 };
 
             let total_h = rh * prows.len() as i32 + if has_trans { g + th * trows.len() as i32 } else { 0 };
             let fits = total_h <= h
@@ -1291,22 +1302,17 @@ unsafe fn build_archive_taskbar(w: i32, h: i32, scale: f32, line: &Line, at: &Ar
         let top0 = ((h - total_h) / 2).max(0);
         let p_px = (chosen_size as f32 * scale) as i32;
 
-        let mut rows = Vec::new();
-        let mask = render_mask_dib(w, h, |dc| {
-            let f = make_font(p_px, FW_BOLD as i32, w!("IBM Plex Sans"));
-            let old = SelectObject(dc, f);
-            SetTextCharacterExtra(dc, tracking_px(p_px as f32));
-            for (idx, (first, edges)) in primary_rows.into_iter().enumerate() {
-                let rw = *edges.last().unwrap_or(&0);
-                let left = (w - rw) / 2;
+        let mask = draw_rows_mask(w, h, &line.text, &primary_rows, p_px, FW_BOLD as i32, w!("IBM Plex Sans"), top0, primary_h, |e| (w - *e.last().unwrap_or(&0)) / 2);
+        let rows: Vec<TextRow> = primary_rows
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (first, edges))| {
+                let left = (w - *edges.last().unwrap_or(&0)) / 2;
                 let top = top0 + primary_h * idx as i32;
-                TextOutW(dc, left, top, line.text[first..].as_ptr(), edges.len() as i32);
                 let spans = build_syllable_spans(&line.text, first, left, &edges, &line.points);
-                rows.push(TextRow { translation: false, first, left, top, edges, spans });
-            }
-            SelectObject(dc, old);
-            DeleteObject(f);
-        });
+                TextRow { translation: false, first, left, top, edges, spans }
+            })
+            .collect();
 
         let glow_r = ((3.0 * scale).round() as usize).max(1);
         let glow_mask = box_blur(&mask, w as usize, h as usize, glow_r);
@@ -1314,19 +1320,7 @@ unsafe fn build_archive_taskbar(w: i32, h: i32, scale: f32, line: &Line, at: &Ar
         let trans_mask = if has_trans {
             let t_top0 = top0 + primary_h * rows.len() as i32 + gap;
             let t_px = ((p_px as f32 * AT_TRANS_SCALE).round() as i32).max((9.0 * scale) as i32);
-            render_mask_dib(w, h, |dc| {
-                let f = make_font(t_px, FW_SEMIBOLD as i32, w!("IBM Plex Sans SmBld"));
-                let old = SelectObject(dc, f);
-                SetTextCharacterExtra(dc, tracking_px(t_px as f32));
-                for (idx, (first, edges)) in trans_rows.into_iter().enumerate() {
-                    let rw = *edges.last().unwrap_or(&0);
-                    let left = (w - rw) / 2;
-                    let top = t_top0 + trans_h * idx as i32;
-                    TextOutW(dc, left, top, line.translation[first..].as_ptr(), edges.len() as i32);
-                }
-                SelectObject(dc, old);
-                DeleteObject(f);
-            })
+            draw_rows_mask(w, h, &line.translation, &trans_rows, t_px, FW_SEMIBOLD as i32, w!("IBM Plex Sans SmBld"), t_top0, trans_h, |e| (w - *e.last().unwrap_or(&0)) / 2)
         } else {
             vec![]
         };
@@ -1361,7 +1355,6 @@ unsafe fn build_archive_fullscreen(
     scale: f32,
     at: &ArchiveData,
     points: &[(f32, f32)],
-    scroll_from: f32,
     scroll_dir: i32,
 ) -> ArchiveState {
     unsafe {
@@ -1409,28 +1402,12 @@ unsafe fn build_archive_fullscreen(
                 continue;
             }
             // Keep identical font size across active and inactive lines so text never re-wraps and shifts Y on transition.
-            let font_sz = base_font;
-            let trans_sz = (font_sz * AT_TRANS_SCALE).max(12.0 * scale);
-            let trans_gap = (font_sz * AT_TRANS_GAP).round() as i32;
+            let main_px = base_font.round() as i32;
+            let trans_px = (base_font * AT_TRANS_SCALE).max(12.0 * scale).round() as i32;
+            let trans_gap = (base_font * AT_TRANS_GAP).round() as i32;
 
-            let f_main = make_font(font_sz.round() as i32, FW_BOLD as i32, w!("IBM Plex Sans"));
-            let old = SelectObject(measure_dc, f_main);
-            SetTextCharacterExtra(measure_dc, tracking_px(font_sz));
-            let (main_rh, main_rows) = layout_wrapped(measure_dc, &entry.text, content_w);
-            SelectObject(measure_dc, old);
-            DeleteObject(f_main);
-
-            let (trans_rh, trans_rows) = if !entry.translation.is_empty() {
-                let f_tr = make_font(trans_sz.round() as i32, FW_SEMIBOLD as i32, w!("IBM Plex Sans SmBld"));
-                let old2 = SelectObject(measure_dc, f_tr);
-                SetTextCharacterExtra(measure_dc, tracking_px(trans_sz));
-                let res = layout_wrapped(measure_dc, &entry.translation, content_w);
-                SelectObject(measure_dc, old2);
-                DeleteObject(f_tr);
-                res
-            } else {
-                (0, vec![])
-            };
+            let (main_rh, main_rows) = measure_font_rows(measure_dc, &entry.text, content_w, main_px, FW_BOLD as i32, w!("IBM Plex Sans"));
+            let (trans_rh, trans_rows) = measure_font_rows(measure_dc, &entry.translation, content_w, trans_px, FW_SEMIBOLD as i32, w!("IBM Plex Sans SmBld"));
 
             let main_step = (main_rh as f32 * 1.18).round() as i32;
             let trans_step = (trans_rh as f32 * 1.15).round() as i32;
@@ -1450,44 +1427,29 @@ unsafe fn build_archive_fullscreen(
                 (blur_r as i32 * 2 + 4).min(margin)
             };
             let sh = content_h + pad * 2;
+            let main_mask = draw_rows_mask(strip_w, sh, &entry.text, &main_rows, main_px, FW_BOLD as i32, w!("IBM Plex Sans"), pad, main_step, |_| text_x);
+            let tr_mask = if !trans_rows.is_empty() {
+                draw_rows_mask(strip_w, sh, &entry.translation, &trans_rows, trans_px, FW_SEMIBOLD as i32, w!("IBM Plex Sans SmBld"), pad + main_total_h + trans_gap, trans_step, |_| text_x)
+            } else {
+                vec![]
+            };
 
             if dist == 0 {
-                let mut rows = Vec::new();
-                let mask = render_mask_dib(strip_w, sh, |dc| {
-                    let f = make_font(font_sz.round() as i32, FW_BOLD as i32, w!("IBM Plex Sans"));
-                    let old = SelectObject(dc, f);
-                    SetTextCharacterExtra(dc, tracking_px(font_sz));
-                    for (idx, (first, edges)) in main_rows.into_iter().enumerate() {
+                let rows: Vec<TextRow> = main_rows
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, (first, edges))| {
                         let top = pad + main_step * idx as i32;
-                        TextOutW(dc, text_x, top, entry.text[first..].as_ptr(), edges.len() as i32);
                         let spans = build_syllable_spans(&entry.text, first, text_x, &edges, points);
                         for cs in &spans {
                             settle_end_ms = settle_end_ms.max(cs.end_ms + AT_LIFT_SETTLE_MS);
                         }
-                        rows.push(TextRow { translation: false, first, left: text_x, top, edges, spans });
-                    }
-                    SelectObject(dc, old);
-                    DeleteObject(f);
-                });
-                let glow_mask = box_blur(&mask, strip_w as usize, sh as usize, glow_r);
-                let trans_blur_mask = if scroll_dir != 0 {
-                    box_blur(&mask, strip_w as usize, sh as usize, focus_blur_r)
-                } else {
-                    vec![]
-                };
-                let trans_mask = if !trans_rows.is_empty() {
-                    let ty0 = pad + main_total_h + trans_gap;
-                    render_mask_dib(strip_w, sh, |dc| {
-                        let f = make_font(trans_sz.round() as i32, FW_SEMIBOLD as i32, w!("IBM Plex Sans SmBld"));
-                        let old = SelectObject(dc, f);
-                        SetTextCharacterExtra(dc, tracking_px(trans_sz));
-                        for (idx, (first, edges)) in trans_rows.into_iter().enumerate() {
-                            let top = ty0 + trans_step * idx as i32;
-                            TextOutW(dc, text_x, top, entry.translation[first..].as_ptr(), edges.len() as i32);
-                        }
-                        SelectObject(dc, old);
-                        DeleteObject(f);
+                        TextRow { translation: false, first, left: text_x, top, edges, spans }
                     })
+                    .collect();
+                let glow_mask = box_blur(&main_mask, strip_w as usize, sh as usize, glow_r);
+                let trans_blur_mask = if scroll_dir != 0 {
+                    box_blur(&main_mask, strip_w as usize, sh as usize, focus_blur_r)
                 } else {
                     vec![]
                 };
@@ -1497,10 +1459,10 @@ unsafe fn build_archive_fullscreen(
                     pad,
                     w: strip_w,
                     h: sh,
-                    mask,
+                    mask: main_mask,
                     trans_blur_mask,
                     glow_mask,
-                    trans_mask,
+                    trans_mask: tr_mask,
                     rows,
                     row_height: main_rh,
                     content_h,
@@ -1508,36 +1470,11 @@ unsafe fn build_archive_fullscreen(
                     alpha_to,
                 });
             } else {
-                let main_mask = render_mask_dib(strip_w, sh, |dc| {
-                    let f = make_font(font_sz.round() as i32, FW_BOLD as i32, w!("IBM Plex Sans"));
-                    let old = SelectObject(dc, f);
-                    SetTextCharacterExtra(dc, tracking_px(font_sz));
-                    for (idx, (first, edges)) in main_rows.into_iter().enumerate() {
-                        let top = pad + main_step * idx as i32;
-                        TextOutW(dc, text_x, top, entry.text[first..].as_ptr(), edges.len() as i32);
-                    }
-                    SelectObject(dc, old);
-                    DeleteObject(f);
-                });
                 let mut combined = main_mask;
-                if !trans_rows.is_empty() {
-                    let ty0 = pad + main_total_h + trans_gap;
-                    let tr_mask = render_mask_dib(strip_w, sh, |dc| {
-                        let f = make_font(trans_sz.round() as i32, FW_SEMIBOLD as i32, w!("IBM Plex Sans SmBld"));
-                        let old = SelectObject(dc, f);
-                        SetTextCharacterExtra(dc, tracking_px(trans_sz));
-                        for (idx, (first, edges)) in trans_rows.into_iter().enumerate() {
-                            let top = ty0 + trans_step * idx as i32;
-                            TextOutW(dc, text_x, top, entry.translation[first..].as_ptr(), edges.len() as i32);
-                        }
-                        SelectObject(dc, old);
-                        DeleteObject(f);
-                    });
-                    for (dst, &src) in combined.iter_mut().zip(tr_mask.iter()) {
-                        let scaled = (src as f32 * AT_TRANS_ALPHA) as u8;
-                        if scaled > *dst {
-                            *dst = scaled;
-                        }
+                for (dst, &src) in combined.iter_mut().zip(tr_mask.iter()) {
+                    let scaled = (src as f32 * AT_TRANS_ALPHA) as u8;
+                    if scaled > *dst {
+                        *dst = scaled;
                     }
                 }
                 let blurred = box_blur(&combined, strip_w as usize, sh as usize, blur_r);
@@ -1582,16 +1519,16 @@ unsafe fn build_archive_fullscreen(
         }
 
         // Use the exact height of the strip that just left y_anchor so t=0 matches the previous frame pixel-for-pixel.
-        let exact_scroll_from = if scroll_dir > 0 {
-            strips.iter().find(|s| s.rel == -1).map(|s| (s.content_h + entry_gap) as f32).unwrap_or(scroll_from)
+        let scroll_from = if scroll_dir > 0 {
+            strips.iter().find(|s| s.rel == -1).map(|s| (s.content_h + entry_gap) as f32).unwrap_or(0.0)
         } else if scroll_dir < 0 {
-            strips.iter().find(|s| s.rel == 0).map(|s| -((s.content_h + entry_gap) as f32)).unwrap_or(scroll_from)
+            strips.iter().find(|s| s.rel == 0).map(|s| -((s.content_h + entry_gap) as f32)).unwrap_or(0.0)
         } else {
             0.0
         };
 
         let max_stagger = strips.len().saturating_sub(1) as f32 * AT_STAGGER_MS;
-        let scroll_end_ms = if scroll_dir != 0 && exact_scroll_from.abs() > 0.5 {
+        let scroll_end_ms = if scroll_dir != 0 && scroll_from.abs() > 0.5 {
             (AT_SCROLL_MS + max_stagger).max(AT_ALPHA_OUT_MS)
         } else {
             0.0
@@ -1608,12 +1545,11 @@ unsafe fn build_archive_fullscreen(
             dots_y: y_anchor + (base_font * 0.52).round() as i32,
             dot_r,
             dot_gap: dot_r * 3.4,
-            scroll_from: exact_scroll_from,
+            scroll_from,
             scroll_dir,
             scroll_started: Instant::now(),
             scroll_end_ms,
             scroll_settled: scroll_end_ms <= 0.0,
-            entry_gap,
             max_lift,
             settle_end_ms,
             scale,
@@ -1667,11 +1603,7 @@ fn paint_archive_region(
         if strip.rel == 0 && st.solo {
             let cy = st.dots_y + scroll_y;
             if cy + (st.dot_r * 2.0) as i32 >= clip_y0 && cy - (st.dot_r * 2.0) as i32 <= clip_y1 {
-                draw_dots(
-                    pixels, w, h,
-                    st.dots_x as f32, cy as f32, st.dot_r, st.dot_gap,
-                    pos_ms, st.solo_ms, None, 0, false,
-                );
+                draw_dots(pixels, w, h, st.dots_x as f32, cy as f32, st.dot_r, st.dot_gap, pos_ms, st.solo_ms, false);
             }
             continue;
         }
@@ -1730,46 +1662,11 @@ fn paint_archive_region(
             let active_alpha = strip.alpha_from + (strip.alpha_to - strip.alpha_from) * focus_t;
             let lift_pad = st.max_lift.ceil() as i32;
             let feather = (30.0 * st.scale).round().max(12.0) as i32;
+            let smooth_r = (4.0 * st.scale).round().max(2.0) as usize;
             let row_waves: Vec<(Vec<f32>, Vec<f32>)> = strip
                 .rows
                 .iter()
-                .map(|r| {
-                    let mut lifts = vec![0.0f32; x_limit as usize];
-                    let mut glows = vec![0.0f32; x_limit as usize];
-                    for cs in &r.spans {
-                        let norm = span_lift(pos_ms, cs.start_ms, cs.end_ms);
-                        if norm <= 0.005 {
-                            continue;
-                        }
-                        let l = norm * st.max_lift;
-                        let c0 = cs.x0.max(0) as usize;
-                        let c1 = cs.x1.min(x_limit) as usize;
-                        if c0 < c1 {
-                            for c in &mut lifts[c0..c1] {
-                                *c = c.max(l);
-                            }
-                        }
-                        let g0 = (cs.x0 - feather).max(0);
-                        let g1 = (cs.x1 + feather).min(x_limit);
-                        for gx in g0..g1 {
-                            let t = if gx < cs.x0 {
-                                (cs.x0 - gx) as f32 / feather as f32
-                            } else if gx >= cs.x1 {
-                                (gx - cs.x1 + 1) as f32 / feather as f32
-                            } else {
-                                0.0
-                            };
-                            let c = (t.clamp(0.0, 1.0) * std::f32::consts::FRAC_PI_2).cos();
-                            let g = norm * c * c;
-                            let slot = &mut glows[gx as usize];
-                            if g > *slot {
-                                *slot = g;
-                            }
-                        }
-                    }
-                    smooth_1d(&mut lifts, (4.0 * st.scale).round().max(2.0) as usize);
-                    (lifts, glows)
-                })
+                .map(|r| row_wave(&r.spans, x_limit as usize, pos_ms, st.max_lift, feather, smooth_r))
                 .collect();
 
             for sy in sy0..sy1 {
@@ -1870,8 +1767,6 @@ fn draw_dots(
     gap: f32,
     pos_ms: f32,
     solo_ms: u32,
-    bg_rows: Option<&[[u8; 3]]>,
-    backdrop: u32,
     light: bool,
 ) {
     let progress = if solo_ms > 0 { (pos_ms / solo_ms as f32).clamp(0.0, 1.0) } else { -1.0 };
@@ -1893,15 +1788,13 @@ fn draw_dots(
         let y1 = ((cy + rk + 1.5).ceil() as i32).min(h - 1);
         for py in y0..=y1 {
             let dy = py as f32 - cy;
-            let bg = bg_rows.map(|rows| rows[py as usize]).unwrap_or([0, 0, 0]);
             for px in x0..=x1 {
                 let dx = px as f32 - cx;
                 let dist = (dx * dx + dy * dy).sqrt();
                 let cov = (rk + 0.5 - dist).clamp(0.0, 1.0);
                 if cov > 0.0 {
                     let ta = (cov * alpha * 255.0) as u32;
-                    let idx = (py * w + px) as usize;
-                    pixels[idx] = composite_px(bg[0], bg[1], bg[2], backdrop, ta, light);
+                    pixels[(py * w + px) as usize] = (ta << 24) | if light { 0 } else { ta * 0x01_0101 };
                 }
             }
         }
@@ -1941,11 +1834,10 @@ mod tests {
 
     #[test]
     fn archive_payload_and_effects() {
-        let payload = "at\x1fD:\\Music\\Alb\x1f4500\x1f3:2\x1e-1\x1fPrev\x1fПоп\x1e0\x1fNow\x1fЗараз\x1e1\x1fNext\x1fДалі";
+        let payload = "at\x1f4500\x1f3:2\x1e-1\x1fPrev\x1fПоп\x1e0\x1fNow\x1fЗараз\x1e1\x1fNext\x1fДалі";
         let row = format!("150\t0\t1\t50\t0,0 300,3\tNow\tЗараз\t{payload}");
         let line = Line::parse(&row).unwrap();
         let at = line.archive.as_ref().unwrap();
-        assert_eq!(at.cover, "D:\\Music\\Alb");
         assert_eq!((at.solo_ms, at.song_seq, at.slot), (4500, 3, 2));
         assert_eq!(at.entries.len(), 3);
         assert_eq!(at.entries[0].rel, -1);
@@ -1954,7 +1846,7 @@ mod tests {
         assert!(!line.is_archive_solo());
 
         // Solo detection when rel=0 has empty text.
-        let solo_row = "150\t0\t1\t100\t\t♪\t\tat\x1f\x1f5000\x1f3:-1\x1e0\x1f\x1f\x1e1\x1fNext\x1f";
+        let solo_row = "150\t0\t1\t100\t\t♪\t\tat\x1f5000\x1f3:-1\x1e0\x1f\x1f\x1e1\x1fNext\x1f";
         assert!(Line::parse(solo_row).unwrap().is_archive_solo());
 
         // Box blur softens an impulse and keeps zero-radius identity.
