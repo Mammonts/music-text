@@ -47,6 +47,7 @@ const AT_INACTIVE_SCALE: f32 = 0.95;
 const AT_GLOW_ALPHA: f32 = 0.45;
 const AT_BACKDROP: u32 = 232;
 const AT_SCROLL_MS: f32 = 320.0;
+const AT_LIFT_SETTLE_MS: f32 = 340.0;
 const AT_FALLBACK_BG: [[u8; 3]; 3] = [[0x20, 0x20, 0x20], [0x14, 0x14, 0x14], [0x05, 0x05, 0x05]];
 
 static ROW: Mutex<String> = Mutex::new(String::new());
@@ -173,6 +174,75 @@ struct TextRow {
     left: i32,
     top: i32,
     edges: Vec<i32>,
+    words: Vec<WordSpan>,
+}
+
+/// Horizontal span and timing of a single word inside a `TextRow` (for ArchiveTune word-float).
+struct WordSpan {
+    x0: i32,
+    x1: i32,
+    start_ms: f32,
+    end_ms: f32,
+}
+
+fn time_for_char(points: &[(f32, f32)], ch: f32) -> f32 {
+    if points.is_empty() {
+        return 0.0;
+    }
+    let next = points.partition_point(|p| p.1 < ch);
+    let Some(&(t1, c1)) = points.get(next) else { return points.last().unwrap().0 };
+    let Some(&(t0, c0)) = next.checked_sub(1).and_then(|i| points.get(i)) else { return t1 };
+    if (c1 - c0).abs() < 1e-4 { t0 } else { t0 + (t1 - t0) * (ch - c0) / (c1 - c0) }
+}
+
+fn build_word_spans(text: &[u16], first: usize, left: i32, edges: &[i32], points: &[(f32, f32)]) -> Vec<WordSpan> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < edges.len() {
+        while i < edges.len() && text.get(first + i) == Some(&(b' ' as u16)) {
+            i += 1;
+        }
+        if i >= edges.len() {
+            break;
+        }
+        let a = i;
+        while i < edges.len() && text.get(first + i) != Some(&(b' ' as u16)) {
+            i += 1;
+        }
+        let b = i;
+        let x0 = left + if a == 0 { 0 } else { edges[a - 1] };
+        let x1 = left + edges[b - 1];
+        let start_ms = time_for_char(points, (first + a) as f32);
+        let end_ms = time_for_char(points, (first + b) as f32).max(start_ms + 120.0);
+        out.push(WordSpan { x0, x1, start_ms, end_ms });
+    }
+    out
+}
+
+/// Smooth ArchiveTune word lift [0..1]: rises as the word is sung, glides back over `AT_LIFT_SETTLE_MS`.
+fn word_lift(pos_ms: f32, start_ms: f32, end_ms: f32) -> f32 {
+    if pos_ms <= start_ms || end_ms <= start_ms {
+        return 0.0;
+    }
+    if pos_ms < end_ms {
+        let p = ((pos_ms - start_ms) / (end_ms - start_ms)).clamp(0.0, 1.0);
+        let rise = (p * 2.4).min(1.0);
+        let rise_ease = 1.0 - (1.0 - rise).powi(2);
+        let arc = 0.72 + 0.28 * (p * std::f32::consts::PI).sin();
+        rise_ease * arc
+    } else {
+        let d = ((pos_ms - end_ms) / AT_LIFT_SETTLE_MS).clamp(0.0, 1.0);
+        0.72 * (1.0 - d).powi(2)
+    }
+}
+
+fn sample_y(mask: &[u8], w: usize, min_y: i32, max_y: i32, x: usize, y: f32) -> f32 {
+    let y0 = y.floor() as i32;
+    let y1 = y0 + 1;
+    let f = y - y0 as f32;
+    let v0 = if y0 >= min_y && y0 < max_y { mask[y0 as usize * w + x] as f32 } else { 0.0 };
+    let v1 = if y1 >= min_y && y1 < max_y { mask[y1 as usize * w + x] as f32 } else { 0.0 };
+    v0 + (v1 - v0) * f
 }
 
 impl TextRow {
@@ -788,6 +858,8 @@ struct ArchiveState {
     scroll_from: f32,
     scroll_settled: bool,
     entry_gap: i32,
+    max_lift: f32,
+    settle_end_ms: f32,
     scale: f32,
 }
 
@@ -803,6 +875,8 @@ enum Mode {
         archive_taskbar: bool,
         solo: bool,
         solo_ms: u32,
+        max_lift: f32,
+        settle_end_ms: f32,
         scale: f32,
     },
     /// ArchiveTune fullscreen multi-line scrolling renderer.
@@ -856,7 +930,7 @@ impl Canvas {
             SetBkMode(dc, TRANSPARENT as i32);
 
             if let (Some(at), true) = (&line.archive, line.screen) {
-                let state = build_archive_fullscreen(w, h, scale, at, gradient, scroll_from);
+                let state = build_archive_fullscreen(w, h, scale, at, &line.points, gradient, scroll_from);
                 return Some(Canvas {
                     place,
                     dc,
@@ -906,7 +980,7 @@ impl Canvas {
                         let start = if a == 0 { 0 } else { edges[a - 1] };
                         let edges: Vec<i32> = edges[a..b].iter().map(|x| x - start).collect();
                         let left = (w - edges.last().unwrap_or(&0)) / 2;
-                        rows.push(TextRow { translation, first: a, left, top: row_height * rows.len() as i32, edges });
+                        rows.push(TextRow { translation, first: a, left, top: row_height * rows.len() as i32, edges, words: vec![] });
                     }
                 }
                 let height = row_height * rows.len() as i32;
@@ -947,6 +1021,8 @@ impl Canvas {
                     archive_taskbar: false,
                     solo: false,
                     solo_ms: 0,
+                    max_lift: 0.0,
+                    settle_end_ms: 0.0,
                     scale,
                 },
             })
@@ -981,9 +1057,15 @@ impl Canvas {
                 archive_taskbar,
                 solo,
                 solo_ms,
+                max_lift,
+                settle_end_ms,
                 scale,
             } => {
                 let old = self.painted.replace(sung);
+                let settling = *archive_taskbar && !*solo && pos_ms < *settle_end_ms;
+                if settling {
+                    animating = true;
+                }
                 if *archive_taskbar && *solo {
                     pixels.fill(0);
                     let r = (h as f32 * 0.14).clamp(2.5, 6.0 * *scale);
@@ -1014,25 +1096,52 @@ impl Canvas {
                         }
                         let fill_at = |s: f32| row.fill_x(if row.translation { s * *translation_ratio } else { s });
                         let fill = fill_at(sung);
+                        let lift_pad = max_lift.ceil() as i32;
                         let (from, to) = match old.map(fill_at) {
                             None => (0, w),
+                            Some(_) if settling => (0, w),
                             Some(prev) if prev == fill => continue,
                             Some(prev) => {
                                 let pad = if *archive_taskbar { edge * 2.5 } else { edge };
                                 ((prev.min(fill) - pad).max(0.0) as i32, (prev.max(fill) + pad + 1.0).min(w as f32) as i32)
                             }
                         };
+                        let y_start = (row.top - lift_pad).max(0);
                         let bottom = (row.top + *row_height).min(h);
                         let text = row.left..row.left + row.edges.last().unwrap_or(&0);
                         let glow_active = *archive_taskbar && !glow_mask.is_empty() && !karaoke_done && fill > row.left as f32;
-                        for py in row.top.max(0)..bottom {
+                        let mut col_lift = if *archive_taskbar && *max_lift > 0.0 { vec![0.0f32; w as usize] } else { vec![] };
+                        if !col_lift.is_empty() {
+                            for ws in &row.words {
+                                let l = word_lift(pos_ms, ws.start_ms, ws.end_ms) * *max_lift;
+                                if l > 0.01 {
+                                    let c0 = (ws.x0 - 2).max(0) as usize;
+                                    let c1 = (ws.x1 + 2).min(w - 1) as usize;
+                                    for c in &mut col_lift[c0..=c1] {
+                                        *c = c.max(l);
+                                    }
+                                }
+                            }
+                        }
+                        for py in y_start..bottom {
                             for px in from..to {
                                 let i = (py * w + px) as usize;
                                 let lit = ((fill - px as f32) / edge + 0.5).clamp(0.0, 1.0);
-                                let mut a = (mask[i] as f32 * (unsung + (1.0 - unsung) * lit)) as u32;
+                                let lift = if col_lift.is_empty() { 0.0 } else { col_lift[px as usize] };
+                                let m = if lift > 0.01 {
+                                    sample_y(mask, w as usize, row.top.max(0), bottom, px as usize, py as f32 + lift)
+                                } else {
+                                    mask[i] as f32
+                                };
+                                let mut a = (m * (unsung + (1.0 - unsung) * lit)) as u32;
                                 if glow_active {
+                                    let gm = if lift > 0.01 {
+                                        sample_y(glow_mask, w as usize, y_start, bottom, px as usize, py as f32 + lift)
+                                    } else {
+                                        glow_mask[i] as f32
+                                    };
                                     let dist = ((px as f32 - (fill - edge * 0.5)).abs() / (edge * 2.5)).clamp(0.0, 1.0);
-                                    let ga = (glow_mask[i] as f32 * AT_GLOW_ALPHA * (1.0 - dist)) as u32;
+                                    let ga = (gm * AT_GLOW_ALPHA * (1.0 - dist)) as u32;
                                     a = (a + ga).min(255);
                                 }
                                 if *archive_taskbar && !trans_mask.is_empty() {
@@ -1046,7 +1155,7 @@ impl Canvas {
                         }
                         dirty.left = dirty.left.min(from);
                         dirty.right = dirty.right.max(to);
-                        dirty.top = dirty.top.min(row.top.max(0));
+                        dirty.top = dirty.top.min(y_start);
                         dirty.bottom = dirty.bottom.max(bottom);
                     }
                 }
@@ -1062,9 +1171,13 @@ impl Canvas {
                 let ease = 1.0 - (1.0 - scroll_t).powi(3);
                 let scroll_y = (st.scroll_from * (1.0 - ease)).round() as i32;
                 let scrolling = !st.scroll_settled;
+                let lifting = !st.solo && pos_ms < st.settle_end_ms;
                 if scroll_t >= 1.0 {
                     st.scroll_settled = true;
                 } else {
+                    animating = true;
+                }
+                if lifting {
                     animating = true;
                 }
 
@@ -1109,7 +1222,7 @@ impl Canvas {
                     );
                     dirty = RECT { left: x0, top: y0, right: x1, bottom: y1 };
                     animating = true;
-                } else if old != Some(sung) {
+                } else if old != Some(sung) || lifting {
                     // Steady state: repaint only the active strip band.
                     if let Some(active) = st.strips.iter().find(|s| s.rel == 0) {
                         let y0 = (active.y_base - active.pad).max(0);
@@ -1169,6 +1282,8 @@ unsafe fn build_archive_taskbar(w: i32, h: i32, scale: f32, line: &Line, at: &Ar
                 archive_taskbar: true,
                 solo: true,
                 solo_ms: at.solo_ms,
+                max_lift: 0.0,
+                settle_end_ms: 0.0,
                 scale,
             };
         }
@@ -1233,7 +1348,8 @@ unsafe fn build_archive_taskbar(w: i32, h: i32, scale: f32, line: &Line, at: &Ar
                 let left = (w - rw) / 2;
                 let top = top0 + primary_h * idx as i32;
                 TextOutW(dc, left, top, line.text[first..].as_ptr(), edges.len() as i32);
-                rows.push(TextRow { translation: false, first, left, top, edges });
+                let words = build_word_spans(&line.text, first, left, &edges, &line.points);
+                rows.push(TextRow { translation: false, first, left, top, edges, words });
             }
             SelectObject(dc, old);
             DeleteObject(f);
@@ -1261,6 +1377,13 @@ unsafe fn build_archive_taskbar(w: i32, h: i32, scale: f32, line: &Line, at: &Ar
             vec![]
         };
 
+        let max_lift = (primary_h as f32 * 0.12).clamp(1.5, 3.0 * scale).min(top0.max(0) as f32);
+        let settle_end_ms = rows
+            .iter()
+            .flat_map(|r| r.words.iter())
+            .map(|w| w.end_ms + AT_LIFT_SETTLE_MS)
+            .fold(0.0f32, f32::max);
+
         Mode::Simple {
             mask,
             glow_mask,
@@ -1271,6 +1394,8 @@ unsafe fn build_archive_taskbar(w: i32, h: i32, scale: f32, line: &Line, at: &Ar
             archive_taskbar: true,
             solo: false,
             solo_ms: 0,
+            max_lift,
+            settle_end_ms,
             scale,
         }
     }
@@ -1281,16 +1406,18 @@ unsafe fn build_archive_fullscreen(
     h: i32,
     scale: f32,
     at: &ArchiveData,
+    points: &[(f32, f32)],
     gradient: [[u8; 3]; 3],
     scroll_from: f32,
 ) -> ArchiveState {
     unsafe {
         let base_font = (h as f32 * 0.048).clamp(30.0 * scale, 64.0 * scale);
+        let max_lift = (base_font * 0.13).clamp(5.0 * scale, 10.0 * scale);
         let left_pad = (w as f32 * 0.11) as i32;
         let content_w = (w - 2 * left_pad).min((h as f32 * 1.15) as i32).max(200);
         let max_blur_r = (10.0 * scale).round() as i32;
         let glow_r = (10.0 * scale).round().max(2.0) as usize;
-        let margin = max_blur_r * 2 + 8;
+        let margin = max_blur_r * 2 + max_lift.ceil() as i32 + 8;
         let strip_x = (left_pad - margin).max(0);
         let text_x = left_pad - strip_x;
         let strip_w = (content_w + text_x + margin).min(w - strip_x);
@@ -1300,6 +1427,7 @@ unsafe fn build_archive_fullscreen(
         let measure_dc = CreateCompatibleDC(null_mut());
         let mut strips: Vec<ArchiveStrip> = Vec::new();
         let mut is_solo = false;
+        let mut settle_end_ms = 0.0f32;
 
         for entry in &at.entries {
             let dist = entry.rel.abs();
@@ -1341,7 +1469,7 @@ unsafe fn build_archive_fullscreen(
                 (0, vec![])
             };
 
-            let main_step = (main_rh as f32 * 1.08).round() as i32;
+            let main_step = (main_rh as f32 * 1.18).round() as i32;
             let trans_step = (trans_rh as f32 * 1.15).round() as i32;
             let main_total_h = if main_rows.is_empty() { 0 } else { main_step * (main_rows.len() as i32 - 1) + main_rh };
             let trans_total_h = if trans_rows.is_empty() { 0 } else { trans_gap + trans_step * (trans_rows.len() as i32 - 1) + trans_rh };
@@ -1353,7 +1481,11 @@ unsafe fn build_archive_fullscreen(
                 2 => (5.0 * scale).round() as usize,
                 _ => (10.0 * scale).round() as usize,
             };
-            let pad = if dist == 0 { glow_r as i32 + 4 } else { (blur_r as i32 * 2 + 4).min(margin) };
+            let pad = if dist == 0 {
+                glow_r as i32 + max_lift.ceil() as i32 + 4
+            } else {
+                (blur_r as i32 * 2 + 4).min(margin)
+            };
             let sh = content_h + pad * 2;
 
             if dist == 0 {
@@ -1364,7 +1496,11 @@ unsafe fn build_archive_fullscreen(
                     for (idx, (first, edges)) in main_rows.into_iter().enumerate() {
                         let top = pad + main_step * idx as i32;
                         TextOutW(dc, text_x, top, entry.text[first..].as_ptr(), edges.len() as i32);
-                        rows.push(TextRow { translation: false, first, left: text_x, top, edges });
+                        let words = build_word_spans(&entry.text, first, text_x, &edges, points);
+                        for ws in &words {
+                            settle_end_ms = settle_end_ms.max(ws.end_ms + AT_LIFT_SETTLE_MS);
+                        }
+                        rows.push(TextRow { translation: false, first, left: text_x, top, edges, words });
                     }
                     SelectObject(dc, old);
                     DeleteObject(f);
@@ -1488,6 +1624,8 @@ unsafe fn build_archive_fullscreen(
             scroll_from,
             scroll_settled: scroll_from.abs() <= 0.5,
             entry_gap,
+            max_lift,
+            settle_end_ms,
             scale,
         }
     }
@@ -1547,7 +1685,29 @@ fn paint_archive_region(
                 }
             }
         } else {
-            // Active strip: crisp word-by-word liquid sweep + localized glow + steady translation underneath.
+            // Active strip: crisp word-by-word liquid sweep + per-word lift & fall + localized glow + steady translation.
+            let lift_pad = st.max_lift.ceil() as i32;
+            let row_lifts: Vec<Vec<f32>> = strip
+                .rows
+                .iter()
+                .map(|r| {
+                    let mut cols = vec![0.0f32; x_limit as usize];
+                    for ws in &r.words {
+                        let l = word_lift(pos_ms, ws.start_ms, ws.end_ms) * st.max_lift;
+                        if l > 0.01 {
+                            let c0 = (ws.x0 - 3).max(0) as usize;
+                            let c1 = (ws.x1 + 3).min(x_limit - 1) as usize;
+                            if c0 <= c1 {
+                                for c in &mut cols[c0..=c1] {
+                                    *c = c.max(l);
+                                }
+                            }
+                        }
+                    }
+                    cols
+                })
+                .collect();
+
             for sy in sy0..sy1 {
                 let py = top + sy;
                 let fade = edge_fade(py, h);
@@ -1555,38 +1715,56 @@ fn paint_archive_region(
                 let s_off = (sy * sw) as usize;
                 let d_off = (py * w + st.strip_x) as usize;
 
-                // Determine which wrapped row (if any) owns this scanline for karaoke fill.
-                let row_fill = strip.rows.iter().find_map(|r| {
-                    let r_top = r.top - strip.pad;
-                    let r_bot = r.top + strip.row_height + strip.pad;
-                    if sy >= r_top && sy < r_bot {
-                        Some((r.fill_x(sung), r.left as f32))
+                // Find owning row (including upward lift headroom above row.top).
+                let row_match = strip.rows.iter().enumerate().find_map(|(ri, r)| {
+                    if sy >= r.top - lift_pad && sy < r.top + strip.row_height {
+                        Some((ri, r, r.fill_x(sung)))
                     } else {
                         None
                     }
                 });
+                // Glow can extend into the blur padding above/below the row.
+                let glow_match = row_match.or_else(|| {
+                    strip.rows.iter().enumerate().find_map(|(ri, r)| {
+                        if sy >= r.top - strip.pad && sy < r.top + strip.row_height + strip.pad {
+                            Some((ri, r, r.fill_x(sung)))
+                        } else {
+                            None
+                        }
+                    })
+                });
 
                 for sx in 0..x_limit as usize {
                     let idx = s_off + sx;
-                    let m = strip.mask[idx];
-                    let gm = strip.glow_mask[idx];
                     let tm = if strip.trans_mask.is_empty() { 0 } else { strip.trans_mask[idx] };
-                    if m == 0 && gm == 0 && tm == 0 {
-                        continue;
-                    }
                     let mut a = 0.0f32;
-                    if let Some((fill, row_left)) = row_fill {
-                        if m > 0 {
+                    if let Some((ri, r, fill)) = row_match {
+                        let lift = row_lifts[ri][sx];
+                        let m = if lift > 0.01 {
+                            sample_y(&strip.mask, sw as usize, r.top, (r.top + strip.row_height).min(strip.h), sx, sy as f32 + lift)
+                        } else if sy >= r.top {
+                            strip.mask[idx] as f32
+                        } else {
+                            0.0
+                        };
+                        if m > 0.0 {
                             let lit = ((fill - sx as f32) / edge + 0.5).clamp(0.0, 1.0);
-                            a = m as f32 * (AT_UNSUNG + (1.0 - AT_UNSUNG) * lit);
+                            a = m * (AT_UNSUNG + (1.0 - AT_UNSUNG) * lit);
                         }
-                        if gm > 0 && !karaoke_done && fill > row_left && fill < f32::MAX / 2.0 {
-                            // Localized glow on the currently sung word/frontier (decays once word completes).
-                            let dist = ((sx as f32 - (fill - edge * 0.6)).abs() / (edge * 3.0)).clamp(0.0, 1.0);
-                            a = (a + gm as f32 * AT_GLOW_ALPHA * (1.0 - dist)).min(255.0);
+                    }
+                    if let Some((ri, r, fill)) = glow_match {
+                        if !karaoke_done && fill > r.left as f32 && fill < f32::MAX / 2.0 {
+                            let lift = row_lifts[ri][sx];
+                            let gm = if lift > 0.01 {
+                                sample_y(&strip.glow_mask, sw as usize, 0, strip.h, sx, sy as f32 + lift)
+                            } else {
+                                strip.glow_mask[idx] as f32
+                            };
+                            if gm > 0.0 {
+                                let dist = ((sx as f32 - (fill - edge * 0.6)).abs() / (edge * 3.0)).clamp(0.0, 1.0);
+                                a = (a + gm * AT_GLOW_ALPHA * (1.0 - dist)).min(255.0);
+                            }
                         }
-                    } else if m > 0 {
-                        a = m as f32 * AT_UNSUNG;
                     }
                     if tm > 0 {
                         a = a.max(tm as f32 * AT_TRANS_ALPHA);
@@ -1677,7 +1855,7 @@ mod tests {
         let edges = [10, 20, 30, 40, 50];
         assert_eq!(wrap(&line.text, &edges, 50), [(0, 5)]);
         assert_eq!(wrap(&line.text, &edges, 25), [(0, 2), (3, 5)]);
-        let row = TextRow { translation: false, first: 3, left: 100, top: 0, edges: vec![10, 20] };
+        let row = TextRow { translation: false, first: 3, left: 100, top: 0, edges: vec![10, 20], words: vec![] };
         assert_eq!((row.fill_x(3.0), row.fill_x(4.5), row.fill_x(5.0)), (f32::MIN, 115.0, f32::MAX));
     }
 
@@ -1710,5 +1888,16 @@ mod tests {
         // Cover tint produces dark-to-darker gradient preserving hue.
         let grad = gradient_from_rgb([200, 30, 60]);
         assert!(grad[0][0] > grad[0][1] && grad[0][0] > grad[1][0] && grad[1][0] > grad[2][0]);
+
+        // Word lift rises while singing and smoothly settles back to 0.
+        assert_eq!(word_lift(0.0, 100.0, 500.0), 0.0);
+        let mid = word_lift(300.0, 100.0, 500.0);
+        let falling = word_lift(650.0, 100.0, 500.0);
+        assert!(mid > 0.9 && falling > 0.0 && falling < mid);
+        assert_eq!(word_lift(900.0, 100.0, 500.0), 0.0);
+        let words = build_word_spans(&"hi there".encode_utf16().collect::<Vec<_>>(), 0, 10, &[10, 20, 25, 35, 45, 55, 65, 75], &[(0.0, 0.0), (800.0, 8.0)]);
+        assert_eq!(words.len(), 2);
+        assert_eq!((words[0].x0, words[0].x1), (10, 30));
+        assert_eq!((words[1].x0, words[1].x1), (35, 85));
     }
 }
